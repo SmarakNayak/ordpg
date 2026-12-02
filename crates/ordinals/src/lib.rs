@@ -3,20 +3,22 @@
 
 use {
   bitcoin::{
+    BlockHash, Network, OutPoint, ScriptBuf, Transaction,
+    block::Header,
     consensus::{Decodable, Encodable},
     constants::{DIFFCHANGE_INTERVAL, SUBSIDY_HALVING_INTERVAL},
+    hashes::Hash,
     opcodes,
     script::{self, Instruction},
-    Network, OutPoint, ScriptBuf, Transaction,
   },
-  derive_more::{Display, FromStr},
+  derive_more::with_trait::{Display, FromStr},
   serde::{Deserialize, Serialize},
   serde_with::{DeserializeFromStr, SerializeDisplay},
   std::{
     cmp,
     collections::{HashMap, VecDeque},
     fmt::{self, Formatter},
-    num::ParseIntError,
+    num::{ParseFloatError, ParseIntError},
     ops::{Add, AddAssign, Sub},
   },
   thiserror::Error,

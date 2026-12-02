@@ -6,30 +6,30 @@ use {
   },
   super::*,
   crate::templates::{
-    AddressHtml, BlockHtml, BlocksHtml, ChildrenHtml, ClockSvg, CollectionsHtml, HomeHtml,
-    InputHtml, InscriptionHtml, InscriptionsBlockHtml, InscriptionsHtml, OutputHtml, PageContent,
-    PageHtml, ParentsHtml, PreviewAudioHtml, PreviewCodeHtml, PreviewFontHtml, PreviewImageHtml,
-    PreviewMarkdownHtml, PreviewModelHtml, PreviewPdfHtml, PreviewTextHtml, PreviewUnknownHtml,
-    PreviewVideoHtml, RareTxt, RuneHtml, RuneNotFoundHtml, RunesHtml, SatHtml, SatscardHtml,
-    TransactionHtml,
+    AddressHtml, BlockHtml, BlocksHtml, ChildrenHtml, ClockSvg, CollectionsHtml, GalleriesHtml,
+    GalleryHtml, HomeHtml, InputHtml, InscriptionHtml, InscriptionsBlockHtml, InscriptionsHtml,
+    ItemHtml, OutputHtml, PageContent, PageHtml, ParentsHtml, PreviewAudioHtml, PreviewCodeHtml,
+    PreviewFontHtml, PreviewImageHtml, PreviewMarkdownHtml, PreviewModelHtml, PreviewPdfHtml,
+    PreviewTextHtml, PreviewUnknownHtml, PreviewVideoHtml, RareTxt, RuneHtml, RuneNotFoundHtml,
+    RunesHtml, SatHtml, SatscardHtml, TransactionHtml,
   },
   axum::{
+    Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, Extension, Json, Path, Query},
-    http::{self, header, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri},
+    http::{self, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header},
+    middleware,
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
-    Router,
   },
   axum_server::Handle,
-  brotli::Decompressor,
   rust_embed::RustEmbed,
   rustls_acme::{
+    AcmeConfig,
     acme::{LETS_ENCRYPT_PRODUCTION_DIRECTORY, LETS_ENCRYPT_STAGING_DIRECTORY},
     axum::AxumAcceptor,
     caches::DirCache,
-    AcmeConfig,
   },
-  std::{str, sync::Arc},
   tokio_stream::StreamExt,
   tower_http::{
     compression::CompressionLayer,
@@ -47,6 +47,9 @@ mod error;
 pub mod query;
 mod r;
 mod server_config;
+
+const MEBIBYTE: usize = 1 << 20;
+const PAGE_SIZE: usize = 100;
 
 enum SpawnConfig {
   Https(AxumAcceptor),
@@ -70,6 +73,9 @@ pub(crate) enum OutputType {
   Runic,
 }
 
+#[derive(Default)]
+struct RareTxtCache(Mutex<Option<(Option<BlockHash>, Bytes)>>);
+
 #[derive(Deserialize)]
 struct Search {
   query: String,
@@ -79,12 +85,13 @@ struct Search {
 #[folder = "static"]
 struct StaticAssets;
 
-lazy_static! {
-  static ref SAT_AT_INDEX_PATH: Regex = Regex::new(r"^/r/sat/[^/]+/at/[^/]+$").unwrap();
-}
+static SAT_AT_INDEX_PATH: LazyLock<Regex> =
+  LazyLock::new(|| Regex::new(r"^/r/sat/[^/]+/at/[^/]+$").unwrap());
 
 #[derive(Debug, Parser, Clone)]
 pub struct Server {
+  #[arg(long, help = "Accept PSBT offer submissions to server.")]
+  pub(crate) accept_offers: bool,
   #[arg(
     long,
     help = "Listen on <ADDRESS> for incoming requests. [default: 0.0.0.0]"
@@ -95,6 +102,11 @@ pub struct Server {
     help = "Request ACME TLS certificate for <ACME_DOMAIN>. This ord instance must be reachable at <ACME_DOMAIN>:443 to respond to Let's Encrypt ACME challenges."
   )]
   pub(crate) acme_domain: Vec<String>,
+  #[arg(
+    long,
+    help = "Reject JSON API batch requests for more than <BATCH_LIMIT> items."
+  )]
+  pub(crate) batch_limit: Option<usize>,
   #[arg(
     long,
     help = "Use <CSP_ORIGIN> in Content-Security-Policy header. Set this to the public-facing URL of your ord instance."
@@ -129,7 +141,7 @@ pub struct Server {
   #[arg(long, help = "Redirect HTTP traffic to HTTPS.")]
   pub(crate) redirect_http_to_https: bool,
   #[arg(long, alias = "nosync", help = "Do not update the index.")]
-  pub(crate) no_sync: bool,
+  pub no_sync: bool,
   #[arg(
     long,
     help = "Proxy `/content/INSCRIPTION_ID` and other recursive endpoints to `<PROXY>` if the inscription is not present on current chain."
@@ -144,27 +156,39 @@ pub struct Server {
 }
 
 impl Server {
-  pub fn run(self, settings: Settings, index: Arc<Index>, handle: Handle) -> SubcommandResult {
-    Runtime::new()?.block_on(async {
+  pub fn run(
+    self,
+    settings: Settings,
+    index: Arc<Index>,
+    handle: Handle<SocketAddr>,
+    http_port_tx: Option<std::sync::mpsc::Sender<u16>>,
+  ) -> SubcommandResult {
+    settings.runtime()?.block_on(async {
       let index_clone = index.clone();
       let integration_test = settings.integration_test();
 
-      let index_thread = thread::spawn(move || loop {
-        if SHUTTING_DOWN.load(atomic::Ordering::Relaxed) {
-          break;
-        }
+      if (cfg!(test) || integration_test) && !self.no_sync {
+        index.update().unwrap();
+      }
 
-        if !self.no_sync {
-          if let Err(error) = index_clone.update() {
+      let index_thread = thread::spawn(move || {
+        loop {
+          if SHUTTING_DOWN.load(atomic::Ordering::Relaxed) {
+            break;
+          }
+
+          if !self.no_sync
+            && let Err(error) = index_clone.update()
+          {
             log::warn!("Updating index: {error}");
           }
-        }
 
-        thread::sleep(if integration_test {
-          Duration::from_millis(100)
-        } else {
-          self.polling_interval.into()
-        });
+          thread::sleep(if integration_test {
+            Duration::from_millis(100)
+          } else {
+            self.polling_interval.into()
+          });
+        }
       });
 
       INDEXER.lock().unwrap().replace(index_thread);
@@ -173,6 +197,8 @@ impl Server {
       let acme_domains = self.acme_domains()?;
 
       let server_config = Arc::new(ServerConfig {
+        accept_offers: self.accept_offers,
+        batch_limit: self.batch_limit.or(settings.batch_limit()),
         chain: settings.chain(),
         csp_origin: self.csp_origin.clone(),
         decompress: self.decompress,
@@ -181,6 +207,12 @@ impl Server {
         json_api_enabled: !self.disable_json_api,
         proxy: self.proxy.clone(),
       });
+
+      let body_limit = if server_config.json_api_enabled {
+        DefaultBodyLimit::max(32 * MEBIBYTE)
+      } else {
+        DefaultBodyLimit::max(2 * MEBIBYTE)
+      };
 
       // non-recursive endpoints
       let router = Router::new()
@@ -199,9 +231,17 @@ impl Server {
         .route("/collections", get(Self::collections))
         .route("/collections/{page}", get(Self::collections_paginated))
         .route("/decode/{txid}", get(Self::decode))
+        .route("/galleries", get(Self::galleries))
+        .route("/galleries/{page}", get(Self::galleries_paginated))
         .route("/faq", get(Self::faq))
         .route("/favicon.ico", get(Self::favicon))
         .route("/feed.xml", get(Self::feed))
+        .route("/gallery/{inscription_id}", get(Self::gallery))
+        .route(
+          "/gallery/{inscription_id}/page/{page}",
+          get(Self::gallery_paginated),
+        )
+        .route("/gallery/{inscription_query}/{item}", get(Self::item))
         .route("/input/{block}/{transaction}/{input}", get(Self::input))
         .route("/inscription/{inscription_query}", get(Self::inscription))
         .route(
@@ -209,7 +249,10 @@ impl Server {
           get(Self::inscription_child),
         )
         .route("/inscriptions", get(Self::inscriptions))
-        .route("/inscriptions", post(Self::inscriptions_json))
+        .route(
+          "/inscriptions",
+          post(Self::inscriptions_json).layer(body_limit),
+        )
         .route(
           "/inscriptions/block/{height}",
           get(Self::inscriptions_in_block),
@@ -220,9 +263,12 @@ impl Server {
         )
         .route("/inscriptions/{page}", get(Self::inscriptions_paginated))
         .route("/install.sh", get(Self::install_script))
+        .route("/missing", post(Self::missing).layer(body_limit))
+        .route("/offer", post(Self::offer))
+        .route("/offers", get(Self::offers))
         .route("/ordinal/{sat}", get(Self::ordinal))
         .route("/output/{output}", get(Self::output))
-        .route("/outputs", post(Self::outputs))
+        .route("/outputs", post(Self::outputs).layer(body_limit))
         .route("/outputs/{address}", get(Self::outputs_address))
         .route("/parents/{inscription_id}", get(Self::parents))
         .route(
@@ -250,6 +296,7 @@ impl Server {
         .route("/blockhash/{height}", get(r::block_hash_from_height_string))
         .route("/blockheight", get(r::blockheight_string))
         .route("/blocktime", get(r::blocktime_string))
+        .route("/r/block/{query}", get(r::block))
         .route("/r/blockhash", get(r::blockhash))
         .route("/r/blockhash/{height}", get(r::blockhash_at_height))
         .route("/r/blockheight", get(r::blockheight_string))
@@ -299,15 +346,19 @@ impl Server {
           "/r/sat/{sat_number}/at/{index}/content",
           get(r::sat_at_index_content),
         )
-        .layer(axum::middleware::from_fn(Self::proxy_layer));
+        .layer(middleware::from_fn(Self::proxy_layer));
 
       let router = router.merge(proxiable_routes);
 
       let router = router
         .fallback(Self::fallback)
+        .layer(middleware::from_fn(
+          Self::reject_service_worker_script_requests,
+        ))
         .layer(Extension(index))
         .layer(Extension(server_config.clone()))
         .layer(Extension(settings.clone()))
+        .layer(Extension(Arc::new(RareTxtCache::default())))
         .layer(SetResponseHeaderLayer::if_not_present(
           header::CONTENT_SECURITY_POLICY,
           HeaderValue::from_static("default-src 'self'"),
@@ -325,22 +376,24 @@ impl Server {
         .layer(CompressionLayer::new())
         .with_state(server_config.clone());
 
-      let router = if server_config.json_api_enabled {
-        router.layer(DefaultBodyLimit::disable())
-      } else {
-        router
-      };
-
       let router = if let Some((username, password)) = settings.credentials() {
+        #[allow(deprecated)]
         router.layer(ValidateRequestHeaderLayer::basic(username, password))
       } else {
         router
       };
 
-      match (self.http_port(), self.https_port()) {
+      match (self.http_port(&settings), self.https_port()) {
         (Some(http_port), None) => {
           self
-            .spawn(&settings, router, handle, http_port, SpawnConfig::Http)?
+            .spawn(
+              &settings,
+              router,
+              handle,
+              http_port,
+              SpawnConfig::Http,
+              http_port_tx,
+            )?
             .await??
         }
         (None, Some(https_port)) => {
@@ -351,6 +404,7 @@ impl Server {
               handle,
               https_port,
               SpawnConfig::Https(self.acceptor(&settings)?),
+              None,
             )?
             .await??
         }
@@ -371,7 +425,8 @@ impl Server {
               router.clone(),
               handle.clone(),
               http_port,
-              http_spawn_config
+              http_spawn_config,
+              http_port_tx,
             )?,
             self.spawn(
               &settings,
@@ -379,6 +434,7 @@ impl Server {
               handle,
               https_port,
               SpawnConfig::Https(self.acceptor(&settings)?),
+              None,
             )?
           );
           http_result.and(https_result)??;
@@ -394,9 +450,10 @@ impl Server {
     &self,
     settings: &Settings,
     router: Router,
-    handle: Handle,
+    handle: Handle<SocketAddr>,
     port: u16,
     config: SpawnConfig,
+    port_tx: Option<std::sync::mpsc::Sender<u16>>,
   ) -> Result<task::JoinHandle<io::Result<()>>> {
     let address = match &self.address {
       Some(address) => address.as_str(),
@@ -414,27 +471,45 @@ impl Server {
       .next()
       .ok_or_else(|| anyhow!("failed to get socket addrs"))?;
 
-    if !settings.integration_test() && !cfg!(test) {
-      eprintln!(
-        "Listening on {}://{addr}",
-        match config {
-          SpawnConfig::Https(_) => "https",
-          _ => "http",
-        }
-      );
-    }
+    let test = settings.integration_test() || cfg!(test);
 
     Ok(tokio::spawn(async move {
+      let socket = match addr {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+      };
+
+      socket.set_reuseaddr(true)?;
+      socket.bind(addr)?;
+
+      let listener = socket.listen(4096)?.into_std()?;
+
+      let addr = listener.local_addr()?;
+
+      if !test {
+        eprintln!(
+          "Listening on {}://{addr}",
+          match config {
+            SpawnConfig::Https(_) => "https",
+            _ => "http",
+          }
+        );
+      }
+
+      if let Some(tx) = port_tx {
+        tx.send(addr.port()).unwrap();
+      }
+
       match config {
         SpawnConfig::Https(acceptor) => {
-          axum_server::Server::bind(addr)
+          axum_server::from_tcp(listener)?
             .handle(handle)
             .acceptor(acceptor)
             .serve(router.into_make_service())
             .await
         }
         SpawnConfig::Redirect(destination) => {
-          axum_server::Server::bind(addr)
+          axum_server::from_tcp(listener)?
             .handle(handle)
             .serve(
               Router::new()
@@ -445,7 +520,7 @@ impl Server {
             .await
         }
         SpawnConfig::Http => {
-          axum_server::Server::bind(addr)
+          axum_server::from_tcp(listener)?
             .handle(handle)
             .serve(router.into_make_service())
             .await
@@ -466,14 +541,16 @@ impl Server {
       Ok(self.acme_domain.clone())
     } else {
       Ok(vec![
-        System::host_name().ok_or(anyhow!("no hostname found"))?
+        System::host_name().ok_or(anyhow!("no hostname found"))?,
       ])
     }
   }
 
-  fn http_port(&self) -> Option<u16> {
-    if self.http || self.http_port.is_some() || (self.https_port.is_none() && !self.https) {
-      Some(self.http_port.unwrap_or(80))
+  fn http_port(&self, settings: &Settings) -> Option<u16> {
+    let http_port = self.http_port.or(settings.http_port());
+
+    if self.http || http_port.is_some() || (self.https_port.is_none() && !self.https) {
+      Some(http_port.unwrap_or(80))
     } else {
       None
     }
@@ -524,8 +601,8 @@ impl Server {
     tokio::spawn(async move {
       while let Some(result) = state.next().await {
         match result {
-          Ok(ok) => log::info!("ACME event: {:?}", ok),
-          Err(err) => log::error!("ACME error: {:?}", err),
+          Ok(ok) => log::info!("ACME event: {ok:?}"),
+          Err(err) => log::error!("ACME error: {err:?}"),
         }
       }
     });
@@ -536,7 +613,7 @@ impl Server {
   async fn proxy_layer(
     server_config: Extension<Arc<ServerConfig>>,
     request: http::Request<axum::body::Body>,
-    next: axum::middleware::Next,
+    next: middleware::Next,
   ) -> ServerResult {
     let path = request.uri().path().to_owned();
 
@@ -567,6 +644,17 @@ impl Server {
     }
 
     Ok(response)
+  }
+
+  async fn reject_service_worker_script_requests(
+    request: http::Request<axum::body::Body>,
+    next: middleware::Next,
+  ) -> Response {
+    if request.headers().contains_key("service-worker") {
+      (StatusCode::FORBIDDEN, "service workers are forbidden").into_response()
+    } else {
+      next.run(request).await
+    }
   }
 
   fn index_height(index: &Index) -> ServerResult<Height> {
@@ -630,7 +718,9 @@ impl Server {
 
     if let Ok(form) = Query::<Form>::try_from_uri(&uri) {
       return if let Some(fragment) = form.url.0.fragment() {
-        Ok(Redirect::to(&format!("/satscard?{}", fragment)).into_response())
+        Ok(Redirect::to(&format!("/satscard?{fragment}")).into_response())
+      } else if let Some(query) = form.url.0.query() {
+        Ok(Redirect::to(&format!("/satscard?{query}")).into_response())
       } else {
         Err(ServerError::BadRequest(
           "satscard URL missing fragment".into(),
@@ -679,6 +769,7 @@ impl Server {
   ) -> ServerResult {
     task::block_in_place(|| {
       let inscriptions = index.get_inscription_ids_by_sat(sat)?;
+
       let satpoint = index.rare_sat_satpoint(sat)?.or_else(|| {
         inscriptions.first().and_then(|&first_inscription_id| {
           index
@@ -687,7 +778,10 @@ impl Server {
             .flatten()
         })
       });
+
       let blocktime = index.block_time(sat.height())?;
+
+      let block = index.block_header_at_height(sat.height())?;
 
       let charms = sat.charms();
 
@@ -736,6 +830,7 @@ impl Server {
       } else {
         SatHtml {
           address,
+          block,
           blocktime,
           inscriptions,
           sat,
@@ -812,14 +907,23 @@ impl Server {
   }
 
   async fn outputs(
+    Extension(server_config): Extension<Arc<ServerConfig>>,
     Extension(index): Extension<Arc<Index>>,
     AcceptJson(accept_json): AcceptJson,
     Json(outputs): Json<Vec<OutPoint>>,
   ) -> ServerResult {
     task::block_in_place(|| {
       Ok(if accept_json {
+        server_config.check_batch_limit(outputs.len())?;
+
         let mut response = Vec::new();
         for outpoint in outputs {
+          if outpoint == OutPoint::null() || outpoint == unbound_outpoint() {
+            return Err(ServerError::BadRequest(format!(
+              "outpoint {outpoint} may not be queried in batch"
+            )));
+          }
+
           let (output_info, _) = index
             .get_output_info(outpoint)?
             .ok_or_not_found(|| format!("output {outpoint}"))?;
@@ -910,8 +1014,34 @@ impl Server {
     })
   }
 
-  async fn rare_txt(Extension(index): Extension<Arc<Index>>) -> ServerResult<RareTxt> {
-    task::block_in_place(|| Ok(RareTxt(index.rare_sat_satpoints()?)))
+  async fn rare_txt(
+    Extension(index): Extension<Arc<Index>>,
+    Extension(cache): Extension<Arc<RareTxtCache>>,
+  ) -> ServerResult {
+    task::block_in_place(|| {
+      let mut cache = cache.0.lock().unwrap();
+
+      let body = if let Some((hash, body)) = cache.as_ref()
+        && *hash == index.block_hash(None)?
+      {
+        body.clone()
+      } else {
+        let (hash, satpoints) = index.rare_sat_satpoints()?;
+
+        let body = Bytes::from(
+          RareTxt(satpoints)
+            .to_string()
+            .into_boxed_str()
+            .into_boxed_bytes(),
+        );
+
+        *cache = Some((hash, body.clone()));
+
+        body
+      };
+
+      Ok(([(header::CONTENT_TYPE, "text/plain;charset=utf-8")], body).into_response())
+    })
   }
 
   async fn rune(
@@ -1069,6 +1199,52 @@ impl Server {
 
   async fn install_script() -> Redirect {
     Redirect::to("https://raw.githubusercontent.com/ordinals/ord/master/install.sh")
+  }
+
+  async fn offer(
+    Extension(server_config): Extension<Arc<ServerConfig>>,
+    Extension(index): Extension<Arc<Index>>,
+    offer: String,
+  ) -> ServerResult {
+    if !server_config.accept_offers {
+      return Err(ServerError::NotFound(
+        "this server does not accept offers".into(),
+      ));
+    }
+
+    task::block_in_place(|| {
+      let offer = base64_decode(&offer)
+        .map_err(|err| ServerError::BadRequest(format!("failed to base64 decode PSBT: {err}")))?;
+
+      let offer = Psbt::deserialize(&offer)
+        .map_err(|err| ServerError::BadRequest(format!("invalid offer PSBT: {err}")))?;
+
+      index.insert_offer(offer).map_err(ServerError::Internal)?;
+
+      Ok("".into_response())
+    })
+  }
+
+  async fn offers(
+    Extension(index): Extension<Arc<Index>>,
+    AcceptJson(accept_json): AcceptJson,
+  ) -> ServerResult {
+    if !accept_json {
+      return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+
+    task::block_in_place(|| {
+      Ok(
+        Json(api::Offers {
+          offers: index
+            .get_offers()?
+            .into_iter()
+            .map(|offer| base64_encode(&offer))
+            .collect(),
+        })
+        .into_response(),
+      )
+    })
   }
 
   async fn address(
@@ -1311,11 +1487,13 @@ impl Server {
         Ok(Redirect::to(&format!("/output/{query}")))
       } else if re::INSCRIPTION_ID.is_match(query) || re::INSCRIPTION_NUMBER.is_match(query) {
         Ok(Redirect::to(&format!("/inscription/{query}")))
-      } else if let Some(captures) = re::SATSCARD_URL.captures(query) {
+      } else if let Some(captures) = re::COINKITE_SATSCARD_URL.captures(query) {
         Ok(Redirect::to(&format!(
           "/satscard?{}",
           &captures["parameters"]
         )))
+      } else if let Some(captures) = re::ORDINALS_SATSCARD_URL.captures(query) {
+        Ok(Redirect::to(&format!("/satscard?{}", &captures["query"])))
       } else if re::SPACED_RUNE.is_match(query) {
         Ok(Redirect::to(&format!("/rune/{query}")))
       } else if re::RUNE_ID.is_match(query) {
@@ -1477,7 +1655,7 @@ impl Server {
 
       if let Media::Iframe = media {
         return Ok(
-          r::content_response(inscription, accept_encoding, &server_config)?
+          r::content_response(inscription, accept_encoding, &server_config, true)?
             .ok_or_not_found(|| format!("inscription {inscription_id} content"))?
             .into_response(),
         );
@@ -1584,6 +1762,42 @@ impl Server {
     })
   }
 
+  async fn item(
+    Extension(server_config): Extension<Arc<ServerConfig>>,
+    Extension(index): Extension<Arc<Index>>,
+    Path((DeserializeFromStr(query), i)): Path<(DeserializeFromStr<query::Inscription>, usize)>,
+  ) -> ServerResult<PageHtml<ItemHtml>> {
+    task::block_in_place(|| {
+      if let query::Inscription::Sat(_) = query
+        && !index.has_sat_index()
+      {
+        return Err(ServerError::NotFound("sat index required".into()));
+      }
+
+      let (info, _txout, inscription) = index
+        .inscription_info(query, None)?
+        .ok_or_not_found(|| format!("inscription {query}"))?;
+
+      let properties = inscription.properties();
+
+      let item = properties
+        .gallery
+        .get(i)
+        .ok_or_not_found(|| format!("gallery {query} item {i}"))?
+        .clone();
+
+      Ok(
+        ItemHtml {
+          gallery_id: info.id,
+          gallery_number: info.number,
+          i,
+          item,
+        }
+        .page(server_config),
+      )
+    })
+  }
+
   async fn inscription(
     Extension(server_config): Extension<Arc<ServerConfig>>,
     Extension(index): Extension<Arc<Index>>,
@@ -1610,10 +1824,10 @@ impl Server {
     child: Option<usize>,
   ) -> ServerResult {
     task::block_in_place(|| {
-      if let query::Inscription::Sat(_) = query {
-        if !index.has_sat_index() {
-          return Err(ServerError::NotFound("sat index required".into()));
-        }
+      if let query::Inscription::Sat(_) = query
+        && !index.has_sat_index()
+      {
+        return Err(ServerError::NotFound("sat index required".into()));
       }
 
       let inscription_info = index.inscription_info(query, child)?;
@@ -1630,6 +1844,8 @@ impl Server {
         let (info, txout, inscription) =
           inscription_info.ok_or_not_found(|| format!("inscription {query}"))?;
 
+        let properties = inscription.properties();
+
         InscriptionHtml {
           chain: server_config.chain,
           charms: Charm::Vindicated.unset(info.charms.iter().fold(0, |mut acc, charm| {
@@ -1640,13 +1856,14 @@ impl Server {
           children: info.children,
           fee: info.fee,
           height: info.height,
-          inscription,
           id: info.id,
-          number: info.number,
+          inscription,
           next: info.next,
+          number: info.number,
           output: txout,
           parents: info.parents,
           previous: info.previous,
+          properties,
           rune: info.rune,
           sat: info.sat,
           satpoint: info.satpoint,
@@ -1659,12 +1876,15 @@ impl Server {
   }
 
   async fn inscriptions_json(
+    Extension(server_config): Extension<Arc<ServerConfig>>,
     Extension(index): Extension<Arc<Index>>,
     AcceptJson(accept_json): AcceptJson,
     Json(inscriptions): Json<Vec<InscriptionId>>,
   ) -> ServerResult {
     task::block_in_place(|| {
       Ok(if accept_json {
+        server_config.check_batch_limit(inscriptions.len())?;
+
         let mut response = Vec::new();
         for inscription in inscriptions {
           let query = query::Inscription::Id(inscription);
@@ -1676,6 +1896,23 @@ impl Server {
         }
 
         Json(response).into_response()
+      } else {
+        StatusCode::NOT_FOUND.into_response()
+      })
+    })
+  }
+
+  async fn missing(
+    Extension(server_config): Extension<Arc<ServerConfig>>,
+    Extension(index): Extension<Arc<Index>>,
+    AcceptJson(accept_json): AcceptJson,
+    Json(inscription_ids): Json<Vec<InscriptionId>>,
+  ) -> ServerResult {
+    task::block_in_place(|| {
+      Ok(if accept_json {
+        server_config.check_batch_limit(inscription_ids.len())?;
+
+        Json(index.missing_inscriptions(&inscription_ids)?).into_response()
       } else {
         StatusCode::NOT_FOUND.into_response()
       })
@@ -1695,7 +1932,8 @@ impl Server {
     Path(page_index): Path<usize>,
   ) -> ServerResult {
     task::block_in_place(|| {
-      let (collections, more_collections) = index.get_collections_paginated(100, page_index)?;
+      let (collections, more_collections) =
+        index.get_collections_paginated(PAGE_SIZE, page_index)?;
 
       let prev = page_index.checked_sub(1);
 
@@ -1713,15 +1951,135 @@ impl Server {
     })
   }
 
+  async fn galleries(
+    Extension(server_config): Extension<Arc<ServerConfig>>,
+    Extension(index): Extension<Arc<Index>>,
+    accept_json: AcceptJson,
+  ) -> ServerResult {
+    Self::galleries_paginated(
+      Extension(server_config),
+      Extension(index),
+      Path(0),
+      accept_json,
+    )
+    .await
+  }
+
+  async fn galleries_paginated(
+    Extension(server_config): Extension<Arc<ServerConfig>>,
+    Extension(index): Extension<Arc<Index>>,
+    Path(page_index): Path<u32>,
+    AcceptJson(accept_json): AcceptJson,
+  ) -> ServerResult {
+    task::block_in_place(|| {
+      let (galleries, more) = index.get_galleries_paginated(PAGE_SIZE, page_index.into_usize())?;
+
+      let prev = page_index.checked_sub(1);
+
+      let next = more.then_some(page_index + 1);
+
+      Ok(if accept_json {
+        Json(api::Inscriptions {
+          ids: galleries,
+          page_index,
+          more,
+        })
+        .into_response()
+      } else {
+        GalleriesHtml {
+          inscriptions: galleries,
+          prev,
+          next,
+        }
+        .page(server_config)
+        .into_response()
+      })
+    })
+  }
+
+  async fn gallery(
+    Extension(server_config): Extension<Arc<ServerConfig>>,
+    Extension(index): Extension<Arc<Index>>,
+    Path(inscription_id): Path<InscriptionId>,
+    AcceptJson(accept_json): AcceptJson,
+  ) -> ServerResult {
+    Self::gallery_paginated(
+      Extension(server_config),
+      Extension(index),
+      Path((inscription_id, 0)),
+      AcceptJson(accept_json),
+    )
+    .await
+  }
+
+  async fn gallery_paginated(
+    Extension(server_config): Extension<Arc<ServerConfig>>,
+    Extension(index): Extension<Arc<Index>>,
+    Path((id, page)): Path<(InscriptionId, usize)>,
+    AcceptJson(accept_json): AcceptJson,
+  ) -> ServerResult {
+    task::block_in_place(|| {
+      let inscription = index
+        .get_inscription_by_id(id)?
+        .ok_or_not_found(|| format!("inscription {id}"))?;
+
+      let number = index
+        .get_inscription_entry(id)?
+        .ok_or_not_found(|| format!("inscription {id}"))?
+        .inscription_number;
+
+      let properties = inscription.properties();
+
+      let mut items = properties
+        .gallery
+        .iter()
+        .enumerate()
+        .skip(page.saturating_mul(PAGE_SIZE))
+        .take(PAGE_SIZE.saturating_add(1))
+        .map(|(i, item)| (i, item.id()))
+        .collect::<Vec<(usize, InscriptionId)>>();
+
+      let more = items.len() > PAGE_SIZE;
+
+      if more {
+        items.pop();
+      }
+
+      let prev_page = page.checked_sub(1);
+      let next_page = more.then_some(page + 1);
+
+      Ok(if accept_json {
+        Json(api::Gallery {
+          ids: items.iter().map(|(_, id)| *id).collect(),
+          more,
+          page,
+        })
+        .into_response()
+      } else {
+        GalleryHtml {
+          id,
+          number,
+          items,
+          prev_page,
+          next_page,
+        }
+        .page(server_config)
+        .into_response()
+      })
+    })
+  }
+
   async fn children(
     Extension(server_config): Extension<Arc<ServerConfig>>,
     Extension(index): Extension<Arc<Index>>,
     Path(inscription_id): Path<InscriptionId>,
+    AcceptJson(accept_json): AcceptJson,
   ) -> ServerResult {
     Self::children_paginated(
       Extension(server_config),
       Extension(index),
       Path((inscription_id, 0)),
+      AcceptJson(accept_json),
     )
     .await
   }
@@ -1730,6 +2088,7 @@ impl Server {
     Extension(server_config): Extension<Arc<ServerConfig>>,
     Extension(index): Extension<Arc<Index>>,
     Path((parent, page)): Path<(InscriptionId, usize)>,
+    AcceptJson(accept_json): AcceptJson,
   ) -> ServerResult {
     task::block_in_place(|| {
       let entry = index
@@ -1739,13 +2098,20 @@ impl Server {
       let parent_number = entry.inscription_number;
 
       let (children, more_children) =
-        index.get_children_by_sequence_number_paginated(entry.sequence_number, 100, page)?;
+        index.get_children_by_sequence_number_paginated(entry.sequence_number, PAGE_SIZE, page)?;
 
       let prev_page = page.checked_sub(1);
 
       let next_page = more_children.then_some(page + 1);
 
-      Ok(
+      Ok(if accept_json {
+        Json(api::Children {
+          ids: children,
+          more: more_children,
+          page,
+        })
+        .into_response()
+      } else {
         ChildrenHtml {
           parent,
           parent_number,
@@ -1754,8 +2120,8 @@ impl Server {
           next_page,
         }
         .page(server_config)
-        .into_response(),
-      )
+        .into_response()
+      })
     })
   }
 
@@ -1827,19 +2193,14 @@ impl Server {
     AcceptJson(accept_json): AcceptJson,
   ) -> ServerResult {
     task::block_in_place(|| {
-      let page_size = 100;
-
-      let page_index_usize = usize::try_from(page_index).unwrap_or(usize::MAX);
-      let page_size_usize = usize::try_from(page_size).unwrap_or(usize::MAX);
-
       let mut inscriptions = index
         .get_inscriptions_in_block(block_height)?
         .into_iter()
-        .skip(page_index_usize.saturating_mul(page_size_usize))
-        .take(page_size_usize.saturating_add(1))
+        .skip(page_index.into_usize().saturating_mul(PAGE_SIZE))
+        .take(PAGE_SIZE.saturating_add(1))
         .collect::<Vec<InscriptionId>>();
 
-      let more = inscriptions.len() > page_size_usize;
+      let more = inscriptions.len() > PAGE_SIZE;
 
       if more {
         inscriptions.pop();
@@ -1859,7 +2220,7 @@ impl Server {
           inscriptions,
           more,
           page_index,
-        )?
+        )
         .page(server_config)
         .into_response()
       })
@@ -1890,7 +2251,7 @@ impl Server {
         .ok_or_not_found(|| format!("inscription {id}"))?;
 
       let (parents, more) =
-        index.get_parents_by_sequence_number_paginated(child.parents, 100, page)?;
+        index.get_parents_by_sequence_number_paginated(child.parents, PAGE_SIZE, page)?;
 
       let prev_page = page.checked_sub(1);
 
@@ -1955,11 +2316,10 @@ mod tests {
   use {
     super::*,
     reqwest::{
-      header::{self, HeaderMap},
       StatusCode, Url,
+      header::{self, HeaderMap},
     },
     serde::de::DeserializeOwned,
-    std::net::TcpListener,
     tempfile::TempDir,
   };
 
@@ -2032,12 +2392,6 @@ mod tests {
 
       fs::write(&cookiefile, "username:password").unwrap();
 
-      let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-
       let mut args = vec!["ord".to_string()];
 
       args.push("--bitcoin-rpc-url".into());
@@ -2068,7 +2422,7 @@ mod tests {
       args.push("127.0.0.1".into());
 
       args.push("--http-port".into());
-      args.push(port.to_string());
+      args.push("0".to_string());
 
       args.push("--polling-interval".into());
       args.push("100ms".into());
@@ -2095,33 +2449,23 @@ mod tests {
       let index = Arc::new(Index::open(&settings).unwrap());
       let ord_server_handle = Handle::new();
 
+      let (tx, rx) = std::sync::mpsc::channel();
+
       {
         let index = index.clone();
         let ord_server_handle = ord_server_handle.clone();
-        thread::spawn(|| server.run(settings, index, ord_server_handle).unwrap());
+        thread::spawn(|| {
+          server
+            .run(settings, index, ord_server_handle, Some(tx))
+            .unwrap()
+        });
       }
 
       while index.statistic(crate::index::Statistic::Commits) == 0 {
         thread::sleep(Duration::from_millis(50));
       }
 
-      let client = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-
-      for i in 0.. {
-        match client.get(format!("http://127.0.0.1:{port}/status")).send() {
-          Ok(_) => break,
-          Err(err) => {
-            if i == 400 {
-              panic!("ord server failed to start: {err}");
-            }
-          }
-        }
-
-        thread::sleep(Duration::from_millis(50));
-      }
+      let port = rx.recv().unwrap();
 
       TestServer {
         core,
@@ -2156,7 +2500,7 @@ mod tests {
   struct TestServer {
     core: mockcore::Handle,
     index: Arc<Index>,
-    ord_server_handle: Handle,
+    ord_server_handle: Handle<SocketAddr>,
     #[allow(unused)]
     tempdir: TempDir,
     url: Url,
@@ -2253,6 +2597,69 @@ mod tests {
       assert_eq!(response.status(), StatusCode::OK);
 
       response.json().unwrap()
+    }
+
+    #[track_caller]
+    fn post_json<T: DeserializeOwned>(&self, path: impl AsRef<str>, body: &impl Serialize) -> T {
+      if let Err(error) = self.index.update() {
+        log::error!("{error}");
+      }
+
+      let client = reqwest::blocking::Client::new();
+
+      let response = client
+        .post(self.join_url(path.as_ref()))
+        .json(body)
+        .header(header::ACCEPT, "application/json")
+        .send()
+        .unwrap();
+
+      assert_eq!(response.status(), StatusCode::OK);
+
+      response.json().unwrap()
+    }
+
+    #[track_caller]
+    fn assert_post_json_error(
+      &self,
+      path: impl AsRef<str>,
+      body: &impl Serialize,
+      status: StatusCode,
+      expected_response: &str,
+    ) {
+      let response = reqwest::blocking::Client::new()
+        .post(self.join_url(path.as_ref()))
+        .json(body)
+        .header(header::ACCEPT, "application/json")
+        .send()
+        .unwrap();
+
+      assert_eq!(response.status(), status);
+      assert_eq!(response.text().unwrap(), expected_response);
+    }
+
+    #[track_caller]
+    fn post(
+      &self,
+      path: impl AsRef<str>,
+      body: &str,
+      status: StatusCode,
+    ) -> reqwest::blocking::Response {
+      if let Err(error) = self.index.update() {
+        log::error!("{error}");
+      }
+
+      let client = reqwest::blocking::Client::new();
+
+      let response = client
+        .post(self.join_url(path.as_ref()))
+        .body(body.as_bytes().to_vec())
+        .send()
+        .unwrap();
+
+      assert_eq!(response.status(), status, "{}", response.text().unwrap());
+
+      response
     }
 
     fn join_url(&self, url: &str) -> Url {
@@ -2389,7 +2796,26 @@ mod tests {
 
   #[test]
   fn http_port_defaults_to_80() {
-    assert_eq!(parse_server_args("ord server").1.http_port(), Some(80));
+    let (settings, server) = parse_server_args("ord server");
+    assert_eq!(server.http_port(&settings), Some(80));
+  }
+
+  #[test]
+  fn http_port_is_loaded_from_settings() {
+    let (settings, server) = parse_server_args("ord server");
+    let settings = Settings::from_env([("HTTP_PORT".into(), "8080".into())].into())
+      .unwrap()
+      .or(settings);
+    assert_eq!(server.http_port(&settings), Some(8080));
+  }
+
+  #[test]
+  fn http_port_argument_overrides_settings() {
+    let (settings, server) = parse_server_args("ord server --http-port 9090");
+    let settings = Settings::from_env([("HTTP_PORT".into(), "8080".into())].into())
+      .unwrap()
+      .or(settings);
+    assert_eq!(server.http_port(&settings), Some(9090));
   }
 
   #[test]
@@ -2409,24 +2835,17 @@ mod tests {
 
   #[test]
   fn https_disables_http() {
-    assert_eq!(
-      parse_server_args("ord server --https --acme-cache foo --acme-contact bar --acme-domain baz")
-        .1
-        .http_port(),
-      None
-    );
+    let (settings, server) =
+      parse_server_args("ord server --https --acme-cache foo --acme-contact bar --acme-domain baz");
+    assert_eq!(server.http_port(&settings), None);
   }
 
   #[test]
   fn https_port_disables_http() {
-    assert_eq!(
-      parse_server_args(
-        "ord server --https-port 433 --acme-cache foo --acme-contact bar --acme-domain baz"
-      )
-      .1
-      .http_port(),
-      None
+    let (settings, server) = parse_server_args(
+      "ord server --https-port 433 --acme-cache foo --acme-contact bar --acme-domain baz",
     );
+    assert_eq!(server.http_port(&settings), None);
   }
 
   #[test]
@@ -2443,14 +2862,10 @@ mod tests {
 
   #[test]
   fn http_with_https_leaves_http_enabled() {
-    assert_eq!(
-      parse_server_args(
-        "ord server --https --http --acme-cache foo --acme-contact bar --acme-domain baz"
-      )
-      .1
-      .http_port(),
-      Some(80)
+    let (settings, server) = parse_server_args(
+      "ord server --https --http --acme-cache foo --acme-contact bar --acme-domain baz",
     );
+    assert_eq!(server.http_port(&settings), Some(80));
   }
 
   #[test]
@@ -2467,36 +2882,40 @@ mod tests {
 
   #[test]
   fn acme_contact_accepts_multiple_values() {
-    assert!(Arguments::try_parse_from([
-      "ord",
-      "server",
-      "--address",
-      "127.0.0.1",
-      "--http-port",
-      "0",
-      "--acme-contact",
-      "foo",
-      "--acme-contact",
-      "bar"
-    ])
-    .is_ok());
+    assert!(
+      Arguments::try_parse_from([
+        "ord",
+        "server",
+        "--address",
+        "127.0.0.1",
+        "--http-port",
+        "0",
+        "--acme-contact",
+        "foo",
+        "--acme-contact",
+        "bar"
+      ])
+      .is_ok()
+    );
   }
 
   #[test]
   fn acme_domain_accepts_multiple_values() {
-    assert!(Arguments::try_parse_from([
-      "ord",
-      "server",
-      "--address",
-      "127.0.0.1",
-      "--http-port",
-      "0",
-      "--acme-domain",
-      "foo",
-      "--acme-domain",
-      "bar"
-    ])
-    .is_ok());
+    assert!(
+      Arguments::try_parse_from([
+        "ord",
+        "server",
+        "--address",
+        "127.0.0.1",
+        "--http-port",
+        "0",
+        "--acme-domain",
+        "foo",
+        "--acme-domain",
+        "bar"
+      ])
+      .is_ok()
+    );
   }
 
   #[test]
@@ -2590,6 +3009,10 @@ mod tests {
     );
     TestServer::new().assert_redirect(
       "/search?query=https://getsatscard.com/start%23foo",
+      "/satscard?foo",
+    );
+    TestServer::new().assert_redirect(
+      "/search?query=https://ordinals.com/satscard?foo",
       "/satscard?foo",
     );
   }
@@ -2795,6 +3218,10 @@ mod tests {
       "/output/4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b:0",
     );
     server.assert_redirect(
+      "/4273262611454246626680278280877079635139930168289368354696278617:0",
+      "/output/4273262611454246626680278280877079635139930168289368354696278617:0",
+    );
+    server.assert_redirect(
       "/4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b:0:0",
       "/satpoint/4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b:0:0",
     );
@@ -2805,6 +3232,10 @@ mod tests {
     server.assert_redirect(
       "/000000000000000000000000000000000000000000000000000000000000000f",
       "/tx/000000000000000000000000000000000000000000000000000000000000000f",
+    );
+    server.assert_redirect(
+      "/4273262611454246626680278280877079635139930168289368354696278617",
+      "/tx/4273262611454246626680278280877079635139930168289368354696278617",
     );
     server.assert_redirect(
       "/bc1p5d7rjq7g6rdk2yhzks9smlaqtedr4dekq08ge8ztwac72sfr9rusxg3297",
@@ -2908,7 +3339,7 @@ mod tests {
 
     for i in 1..6 {
       server.assert_response_regex(
-        format!("/rune/{}", i),
+        format!("/rune/{i}"),
         StatusCode::OK,
         ".*<title>Rune AAAAAAAAAAAA.*</title>.*",
       );
@@ -3724,6 +4155,38 @@ mod tests {
   }
 
   #[test]
+  fn output_of_transaction_with_anchor_output() {
+    let server = TestServer::new();
+
+    server.mine_blocks(1);
+
+    let txid = server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(1, 0, 0, Default::default())],
+      recipient: Some(Address::from_script(&ScriptBuf::new_p2a(), Network::Bitcoin).unwrap()),
+      ..default()
+    });
+
+    server.mine_blocks(1);
+
+    let output = server.get_json::<api::Output>(format!("/output/{txid}:0"));
+
+    assert_eq!(output.script_pubkey, ScriptBuf::new_p2a());
+    assert!(!output.spent);
+
+    server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(2, 1, 0, Default::default())],
+      ..default()
+    });
+
+    server.mine_blocks(1);
+
+    let output = server.get_json::<api::Output>(format!("/output/{txid}:0"));
+
+    assert_eq!(output.script_pubkey, ScriptBuf::new_p2a());
+    assert!(output.spent);
+  }
+
+  #[test]
   fn output_without_sat_index() {
     let txid = "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b";
     TestServer::new().assert_response_regex(
@@ -3802,7 +4265,7 @@ mod tests {
     let inscription_id = InscriptionId { txid, index: 0 };
 
     server.assert_response_regex(
-      format!("/inscription/{}", inscription_id),
+      format!("/inscription/{inscription_id}"),
       StatusCode::OK,
       format!(
         ".*<dl>
@@ -4073,6 +4536,28 @@ mod tests {
   }
 
   #[test]
+  fn recursive_block_hex_endpoint() {
+    let server = TestServer::new();
+
+    server.assert_response("/r/block/1", StatusCode::NOT_FOUND, "block 1 not found");
+
+    let block = server.mine_blocks(1)[0].clone();
+    let hex = format!("\"{}\"", consensus::encode::serialize_hex(&block));
+
+    server.assert_response("/r/block/1", StatusCode::OK, &hex);
+    server.assert_response(
+      format!("/r/block/{}", block.block_hash()),
+      StatusCode::OK,
+      &hex,
+    );
+    server.assert_response(
+      "/r/block/467a86f0642b1d284376d13a98ef58310caa49502b0f9a560ee222e0a122fe16",
+      StatusCode::NOT_FOUND,
+      "block 467a86f0642b1d284376d13a98ef58310caa49502b0f9a560ee222e0a122fe16 not found",
+    );
+  }
+
+  #[test]
   fn detect_unrecoverable_reorg() {
     let test_server = TestServer::new();
 
@@ -4099,12 +4584,33 @@ mod tests {
 
   #[test]
   fn rare_with_sat_index() {
-    TestServer::builder().index_sats().build().assert_response(
+    let server = TestServer::builder().index_sats().build();
+
+    let genesis = "0\t4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b:0:0";
+
+    for _ in 0..2 {
+      server.assert_response(
+        "/rare.txt",
+        StatusCode::OK,
+        &format!("sat\tsatpoint\n{genesis}\n"),
+      );
+    }
+
+    let txid = server.mine_blocks(1)[0].txdata[0].compute_txid();
+
+    server.assert_response(
       "/rare.txt",
       StatusCode::OK,
-      "sat\tsatpoint
-0\t4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b:0:0
-",
+      &format!("sat\tsatpoint\n{genesis}\n5000000000\t{txid}:0:0\n"),
+    );
+
+    assert_eq!(
+      server
+        .get("/rare.txt")
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap(),
+      "text/plain;charset=utf-8",
     );
   }
 
@@ -4323,6 +4829,7 @@ mod tests {
         },
         AcceptEncoding::default(),
         &ServerConfig::default(),
+        true,
       )
       .unwrap(),
       None
@@ -4339,6 +4846,7 @@ mod tests {
       },
       AcceptEncoding::default(),
       &ServerConfig::default(),
+      true,
     )
     .unwrap()
     .unwrap();
@@ -4357,6 +4865,7 @@ mod tests {
       },
       AcceptEncoding::default(),
       &ServerConfig::default(),
+      true,
     )
     .unwrap()
     .unwrap();
@@ -4380,11 +4889,17 @@ mod tests {
         csp_origin: Some("https://ordinals.com".into()),
         ..default()
       },
+      true,
     )
     .unwrap()
     .unwrap();
 
-    assert_eq!(headers["content-security-policy"], HeaderValue::from_static("default-src https://ordinals.com/content/ https://ordinals.com/blockheight https://ordinals.com/blockhash https://ordinals.com/blockhash/ https://ordinals.com/blocktime https://ordinals.com/r/ 'unsafe-eval' 'unsafe-inline' data: blob:"));
+    assert_eq!(
+      headers["content-security-policy"],
+      HeaderValue::from_static(
+        "default-src https://ordinals.com/content/ https://ordinals.com/blockheight https://ordinals.com/blockhash https://ordinals.com/blockhash/ https://ordinals.com/blocktime https://ordinals.com/r/ 'unsafe-eval' 'unsafe-inline' data: blob:"
+      )
+    );
   }
 
   #[test]
@@ -4404,12 +4919,11 @@ mod tests {
       let inscription_id = InscriptionId { txid, index: 0 };
 
       server.assert_response_csp(
-        format!("/preview/{}", inscription_id),
+        format!("/preview/{inscription_id}"),
         StatusCode::OK,
         "default-src 'self'",
         format!(
-          ".*<html lang=en data-inscription={}>.*<title>Inscription 0 Preview</title>.*",
-          inscription_id
+          ".*<html lang=en data-inscription={inscription_id}>.*<title>Inscription 0 Preview</title>.*"
         ),
       );
     }
@@ -4432,10 +4946,10 @@ mod tests {
       let inscription_id = InscriptionId { txid, index: 0 };
 
       server.assert_response_csp(
-        format!("/preview/{}", inscription_id),
+        format!("/preview/{inscription_id}"),
         StatusCode::OK,
         "default-src https://ordinals.com",
-        format!(".*<html lang=en data-inscription={}>.*", inscription_id),
+        format!(".*<html lang=en data-inscription={inscription_id}>.*"),
       );
     }
   }
@@ -4475,6 +4989,7 @@ mod tests {
       },
       AcceptEncoding::default(),
       &ServerConfig::default(),
+      true,
     )
     .unwrap()
     .unwrap();
@@ -4493,6 +5008,7 @@ mod tests {
       },
       AcceptEncoding::default(),
       &ServerConfig::default(),
+      true,
     )
     .unwrap()
     .unwrap();
@@ -4521,10 +5037,10 @@ mod tests {
     server.mine_blocks(1);
 
     server.assert_response_csp(
-      format!("/preview/{}", inscription_id),
+      format!("/preview/{inscription_id}"),
       StatusCode::OK,
       "default-src 'self'",
-      format!(".*<html lang=en data-inscription={}>.*", inscription_id),
+      format!(".*<html lang=en data-inscription={inscription_id}>.*"),
     );
   }
 
@@ -4766,6 +5282,47 @@ mod tests {
   }
 
   #[test]
+  fn gallery_items_can_be_looked_up_by_gallery_sat_name() {
+    let server = TestServer::builder()
+      .chain(Chain::Regtest)
+      .index_sats()
+      .build();
+
+    server.mine_blocks(1);
+
+    server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(
+        1,
+        0,
+        0,
+        Inscription {
+          content_type: Some("test/foo".into()),
+          body: Some("foo".into()),
+          properties: Properties {
+            gallery: vec![Item {
+              id: Some(inscription_id(1)),
+              ..default()
+            }],
+            ..default()
+          }
+          .to_inline_cbor(),
+          ..default()
+        }
+        .to_witness(),
+      )],
+      ..default()
+    });
+
+    server.mine_blocks(1);
+
+    server.assert_response_regex(
+      format!("/gallery/{}/0", Sat(5000000000).name()),
+      StatusCode::OK,
+      ".*<title>Gallery 0 Item 0</title.*",
+    );
+  }
+
+  #[test]
   fn inscriptions_can_be_looked_up_by_sat_name_with_letter_i() {
     let server = TestServer::builder()
       .chain(Chain::Regtest)
@@ -5000,7 +5557,7 @@ mod tests {
 
       parent_ids.push(InscriptionId {
         txid: server.core.broadcast_tx(TransactionTemplate {
-          inputs: &[(i + 1, 0, 0, inscription("text/plain", "hello").to_witness())],
+          inputs: &[(i + 1, 0, 0, inscription("image/png", "hello").to_witness())],
           ..default()
         }),
         index: 0,
@@ -5068,6 +5625,760 @@ next
   }
 
   #[test]
+  fn collections_page_ordered_by_most_recent_child() {
+    let server = TestServer::builder()
+      .chain(Chain::Regtest)
+      .index_sats()
+      .build();
+
+    server.mine_blocks(1);
+    let parent_a = InscriptionId {
+      txid: server.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(1, 0, 0, inscription("image/png", "parent a").to_witness())],
+        ..default()
+      }),
+      index: 0,
+    };
+
+    server.mine_blocks(1);
+    let parent_b = InscriptionId {
+      txid: server.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(2, 0, 0, inscription("image/png", "parent b").to_witness())],
+        ..default()
+      }),
+      index: 0,
+    };
+
+    server.mine_blocks(1);
+    let parent_c = InscriptionId {
+      txid: server.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(3, 0, 0, inscription("image/png", "parent c").to_witness())],
+        ..default()
+      }),
+      index: 0,
+    };
+
+    server.mine_blocks(1);
+    server.mine_blocks(1);
+
+    server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[
+        (2, 1, 0, Default::default()),
+        (
+          4,
+          0,
+          0,
+          Inscription {
+            content_type: Some("text/plain".into()),
+            body: Some("child a1".into()),
+            parents: vec![parent_a.value()],
+            ..default()
+          }
+          .to_witness(),
+        ),
+      ],
+      outputs: 2,
+      output_values: &[50 * COIN_VALUE, 50 * COIN_VALUE],
+      ..default()
+    });
+
+    server.mine_blocks(1);
+
+    server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[
+        (3, 1, 0, Default::default()),
+        (
+          5,
+          0,
+          0,
+          Inscription {
+            content_type: Some("text/plain".into()),
+            body: Some("child b1".into()),
+            parents: vec![parent_b.value()],
+            ..default()
+          }
+          .to_witness(),
+        ),
+      ],
+      outputs: 2,
+      output_values: &[50 * COIN_VALUE, 50 * COIN_VALUE],
+      ..default()
+    });
+
+    server.mine_blocks(1);
+
+    server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[
+        (4, 1, 0, Default::default()),
+        (
+          6,
+          0,
+          0,
+          Inscription {
+            content_type: Some("text/plain".into()),
+            body: Some("child c1".into()),
+            parents: vec![parent_c.value()],
+            ..default()
+          }
+          .to_witness(),
+        ),
+      ],
+      outputs: 2,
+      output_values: &[50 * COIN_VALUE, 50 * COIN_VALUE],
+      ..default()
+    });
+
+    server.mine_blocks(1);
+
+    server.assert_response_regex(
+      "/collections",
+      StatusCode::OK,
+      format!(
+        ".*<h1>Collections</h1>\n<div class=thumbnails>\n  <a href=/inscription/{parent_c}>.*</a>\n  <a href=/inscription/{parent_b}>.*</a>\n  <a href=/inscription/{parent_a}>.*</a>\n</div>.*"
+      ),
+    );
+
+    server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[
+        (6, 1, 0, Default::default()),
+        (
+          7,
+          0,
+          0,
+          Inscription {
+            content_type: Some("text/plain".into()),
+            body: Some("child a2".into()),
+            parents: vec![parent_a.value()],
+            ..default()
+          }
+          .to_witness(),
+        ),
+      ],
+      outputs: 2,
+      output_values: &[50 * COIN_VALUE, 50 * COIN_VALUE],
+      ..default()
+    });
+
+    server.mine_blocks(1);
+
+    server.assert_response_regex(
+      "/collections",
+      StatusCode::OK,
+      format!(
+        ".*<h1>Collections</h1>\n<div class=thumbnails>\n  <a href=/inscription/{parent_a}>.*</a>\n  <a href=/inscription/{parent_c}>.*</a>\n  <a href=/inscription/{parent_b}>.*</a>\n</div>.*"
+      ),
+    );
+  }
+
+  #[test]
+  fn collections_page_shows_both_parents_of_multi_parent_child() {
+    let server = TestServer::builder()
+      .chain(Chain::Regtest)
+      .index_sats()
+      .build();
+
+    server.mine_blocks(1);
+    let parent_a = InscriptionId {
+      txid: server.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(1, 0, 0, inscription("image/png", "parent a").to_witness())],
+        ..default()
+      }),
+      index: 0,
+    };
+
+    server.mine_blocks(1);
+    let parent_b = InscriptionId {
+      txid: server.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(2, 0, 0, inscription("image/png", "parent b").to_witness())],
+        ..default()
+      }),
+      index: 0,
+    };
+
+    server.mine_blocks(1);
+
+    server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[
+        (2, 1, 0, Default::default()),
+        (3, 1, 0, Default::default()),
+        (
+          3,
+          0,
+          0,
+          Inscription {
+            content_type: Some("text/plain".into()),
+            body: Some("child".into()),
+            parents: vec![parent_a.value(), parent_b.value()],
+            ..default()
+          }
+          .to_witness(),
+        ),
+      ],
+      outputs: 3,
+      output_values: &[50 * COIN_VALUE, 50 * COIN_VALUE, 50 * COIN_VALUE],
+      ..default()
+    });
+
+    server.mine_blocks(1);
+
+    server.assert_response_regex(
+      "/collections",
+      StatusCode::OK,
+      format!(
+        ".*<h1>Collections</h1>\n<div class=thumbnails>\n  <a href=/inscription/{parent_a}>.*</a>\n  <a href=/inscription/{parent_b}>.*</a>\n</div>.*"
+      ),
+    );
+  }
+
+  #[test]
+  fn galleries_page_prev_and_next() {
+    let server = TestServer::builder()
+      .chain(Chain::Regtest)
+      .index_sats()
+      .build();
+
+    let mut gallery_item_ids = Vec::new();
+
+    for i in 0..15 {
+      server.mine_blocks(1);
+
+      gallery_item_ids.push(InscriptionId {
+        txid: server.core.broadcast_tx(TransactionTemplate {
+          inputs: &[(
+            i + 1,
+            0,
+            0,
+            inscription("image/png", "gallery item").to_witness(),
+          )],
+          ..default()
+        }),
+        index: 0,
+      });
+    }
+
+    for i in 0..101 {
+      server.mine_blocks(1);
+
+      let gallery_items = gallery_item_ids
+        .iter()
+        .cycle()
+        .skip((i * 3) % gallery_item_ids.len())
+        .take(3)
+        .map(|&id| properties::Item {
+          id: Some(id),
+          attributes: Attributes::default(),
+          index: None,
+        })
+        .collect::<Vec<_>>();
+
+      let properties = Properties {
+        attributes: Attributes::default(),
+        gallery: gallery_items,
+        txids: Vec::new(),
+      };
+
+      server.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(
+          i + 16,
+          0,
+          0,
+          Inscription {
+            content_type: Some("image/png".into()),
+            body: Some("gallery".into()),
+            properties: properties.to_inline_cbor(),
+            ..default()
+          }
+          .to_witness(),
+        )],
+        ..default()
+      });
+    }
+
+    server.mine_blocks(1);
+
+    server.assert_response_regex(
+      "/galleries",
+      StatusCode::OK,
+      r".*
+<h1>Galleries</h1>
+<div class=thumbnails>
+  <a href=/inscription/.*><iframe .* src=/preview/.*></iframe></a>
+  (<a href=/inscription/[[:xdigit:]]{64}i0>.*</a>\s*){99}
+</div>
+<div class=center>
+prev
+<a class=next href=/galleries/1>next</a>
+</div>.*"
+        .to_string()
+        .unindent(),
+    );
+
+    server.assert_response_regex(
+      "/galleries/1",
+      StatusCode::OK,
+      ".*
+<h1>Galleries</h1>
+<div class=thumbnails>
+  <a href=/inscription/.*><iframe .* src=/preview/.*></iframe></a>
+</div>
+<div class=center>
+<a class=prev href=/galleries/0>prev</a>
+next
+</div>.*"
+        .unindent(),
+    );
+
+    server.assert_response_regex(
+      "/galleries",
+      StatusCode::OK,
+      r".*<a href=/galleries title=galleries><img class=icon src=/static/box-archive\.svg></a>.*",
+    );
+  }
+
+  #[test]
+  fn gallery_page_prev_and_next() {
+    let server = TestServer::builder().chain(Chain::Regtest).build();
+
+    let mut gallery_item_ids = Vec::new();
+
+    for i in 0..101 {
+      server.mine_blocks(1);
+
+      gallery_item_ids.push(InscriptionId {
+        txid: server.core.broadcast_tx(TransactionTemplate {
+          inputs: &[(
+            i + 1,
+            0,
+            0,
+            inscription("text/plain", "gallery item").to_witness(),
+          )],
+          ..default()
+        }),
+        index: 0,
+      });
+    }
+
+    let gallery_items = gallery_item_ids
+      .iter()
+      .map(|&id| properties::Item {
+        id: Some(id),
+        attributes: Attributes::default(),
+        index: None,
+      })
+      .collect::<Vec<_>>();
+
+    let properties = Properties {
+      attributes: Attributes::default(),
+      gallery: gallery_items,
+      txids: Vec::new(),
+    };
+
+    server.mine_blocks(1);
+
+    let gallery_id = InscriptionId {
+      txid: server.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(
+          102,
+          0,
+          0,
+          Inscription {
+            content_type: Some("text/plain".into()),
+            body: Some("gallery".into()),
+            properties: properties.to_inline_cbor(),
+            ..default()
+          }
+          .to_witness(),
+        )],
+        ..default()
+      }),
+      index: 0,
+    };
+
+    server.mine_blocks(1);
+
+    let response = server.get(format!("/gallery/{gallery_id}"));
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().unwrap();
+    assert!(body.contains(&format!(
+      "<h1><a href=/inscription/{gallery_id}>Inscription"
+    )));
+    assert!(body.contains(&format!("href=/gallery/{gallery_id}/0")));
+    assert!(body.contains(&format!(
+      "<a class=next href=/gallery/{gallery_id}/page/1>next</a>"
+    )));
+
+    let response = server.get(format!("/gallery/{gallery_id}/page/1"));
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().unwrap();
+    assert!(body.contains(&format!(
+      "<h1><a href=/inscription/{gallery_id}>Inscription"
+    )));
+    assert!(body.contains(&format!("href=/gallery/{gallery_id}/100")));
+    assert!(body.contains(&format!(
+      "<a class=prev href=/gallery/{gallery_id}/page/0>prev</a>"
+    )));
+  }
+
+  #[test]
+  fn galleries_json() {
+    let server = TestServer::builder()
+      .chain(Chain::Regtest)
+      .index_sats()
+      .build();
+
+    server.mine_blocks(1);
+
+    let item_id = InscriptionId {
+      txid: server.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(1, 0, 0, inscription("image/png", "foo").to_witness())],
+        ..default()
+      }),
+      index: 0,
+    };
+
+    server.mine_blocks(1);
+
+    let gallery_id = InscriptionId {
+      txid: server.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(
+          2,
+          0,
+          0,
+          Inscription {
+            content_type: Some("image/png".into()),
+            body: Some("bar".into()),
+            properties: Properties {
+              gallery: vec![Item {
+                id: Some(item_id),
+                ..default()
+              }],
+              ..default()
+            }
+            .to_inline_cbor(),
+            ..default()
+          }
+          .to_witness(),
+        )],
+        ..default()
+      }),
+      index: 0,
+    };
+
+    server.mine_blocks(1);
+
+    let json: api::Inscriptions = server.get_json("/galleries");
+
+    assert_eq!(json.ids, vec![gallery_id]);
+    assert!(!json.more);
+    assert_eq!(json.page_index, 0);
+  }
+
+  #[test]
+  fn gallery_json() {
+    let server = TestServer::builder()
+      .chain(Chain::Regtest)
+      .index_sats()
+      .build();
+
+    server.mine_blocks(1);
+
+    let item_id = InscriptionId {
+      txid: server.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(1, 0, 0, inscription("image/png", "foo").to_witness())],
+        ..default()
+      }),
+      index: 0,
+    };
+
+    server.mine_blocks(1);
+
+    let gallery_id = InscriptionId {
+      txid: server.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(
+          2,
+          0,
+          0,
+          Inscription {
+            content_type: Some("image/png".into()),
+            body: Some("bar".into()),
+            properties: Properties {
+              gallery: vec![Item {
+                id: Some(item_id),
+                ..default()
+              }],
+              ..default()
+            }
+            .to_inline_cbor(),
+            ..default()
+          }
+          .to_witness(),
+        )],
+        ..default()
+      }),
+      index: 0,
+    };
+
+    server.mine_blocks(1);
+
+    let json: api::Gallery = server.get_json(format!("/gallery/{gallery_id}"));
+
+    assert_eq!(json.ids, vec![item_id]);
+    assert!(!json.more);
+    assert_eq!(json.page, 0);
+  }
+
+  #[test]
+  fn galleries_json_pagination() {
+    let server = TestServer::builder()
+      .chain(Chain::Regtest)
+      .index_sats()
+      .build();
+
+    let mut item_ids = Vec::new();
+
+    for i in 0..3 {
+      server.mine_blocks(1);
+
+      item_ids.push(InscriptionId {
+        txid: server.core.broadcast_tx(TransactionTemplate {
+          inputs: &[(i + 1, 0, 0, inscription("image/png", "foo").to_witness())],
+          ..default()
+        }),
+        index: 0,
+      });
+    }
+
+    let mut gallery_ids = Vec::new();
+
+    for i in 0..101 {
+      server.mine_blocks(1);
+
+      gallery_ids.push(InscriptionId {
+        txid: server.core.broadcast_tx(TransactionTemplate {
+          inputs: &[(
+            i + 4,
+            0,
+            0,
+            Inscription {
+              content_type: Some("image/png".into()),
+              body: Some("bar".into()),
+              properties: Properties {
+                gallery: vec![Item {
+                  id: Some(item_ids[i % item_ids.len()]),
+                  ..default()
+                }],
+                ..default()
+              }
+              .to_inline_cbor(),
+              ..default()
+            }
+            .to_witness(),
+          )],
+          ..default()
+        }),
+        index: 0,
+      });
+    }
+
+    server.mine_blocks(1);
+
+    let json: api::Inscriptions = server.get_json("/galleries");
+
+    assert_eq!(json.ids.len(), 100);
+    assert!(json.more);
+    assert_eq!(json.page_index, 0);
+
+    let json: api::Inscriptions = server.get_json("/galleries/1");
+
+    assert_eq!(json.ids.len(), 1);
+    assert!(!json.more);
+    assert_eq!(json.page_index, 1);
+  }
+
+  #[test]
+  fn non_gallery_inscription_not_in_galleries() {
+    let server = TestServer::builder()
+      .chain(Chain::Regtest)
+      .index_sats()
+      .build();
+
+    server.mine_blocks(1);
+
+    server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(1, 0, 0, inscription("text/plain", "foo").to_witness())],
+      ..default()
+    });
+
+    server.mine_blocks(1);
+
+    let json: api::Inscriptions = server.get_json("/galleries");
+
+    assert!(json.ids.is_empty());
+    assert!(!json.more);
+  }
+
+  #[test]
+  fn hidden_galleries_are_excluded() {
+    let server = TestServer::builder()
+      .chain(Chain::Regtest)
+      .index_sats()
+      .build();
+
+    server.mine_blocks(1);
+
+    let item_id = InscriptionId {
+      txid: server.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(1, 0, 0, inscription("image/png", "foo").to_witness())],
+        ..default()
+      }),
+      index: 0,
+    };
+
+    server.mine_blocks(1);
+
+    server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(
+        2,
+        0,
+        0,
+        Inscription {
+          content_type: Some("text/plain".into()),
+          body: Some("bar".into()),
+          properties: Properties {
+            gallery: vec![Item {
+              id: Some(item_id),
+              ..default()
+            }],
+            ..default()
+          }
+          .to_inline_cbor(),
+          ..default()
+        }
+        .to_witness(),
+      )],
+      ..default()
+    });
+
+    server.mine_blocks(1);
+
+    let visible_gallery_id = InscriptionId {
+      txid: server.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(
+          3,
+          0,
+          0,
+          Inscription {
+            content_type: Some("image/png".into()),
+            body: Some("baz".into()),
+            properties: Properties {
+              gallery: vec![Item {
+                id: Some(item_id),
+                ..default()
+              }],
+              ..default()
+            }
+            .to_inline_cbor(),
+            ..default()
+          }
+          .to_witness(),
+        )],
+        ..default()
+      }),
+      index: 0,
+    };
+
+    server.mine_blocks(1);
+
+    let json: api::Inscriptions = server.get_json("/galleries");
+
+    assert_eq!(json.ids, vec![visible_gallery_id]);
+  }
+
+  #[test]
+  fn hidden_collections_are_excluded() {
+    let server = TestServer::builder()
+      .chain(Chain::Regtest)
+      .index_sats()
+      .build();
+
+    server.mine_blocks(1);
+
+    let hidden_parent = InscriptionId {
+      txid: server.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(1, 0, 0, inscription("text/plain", "foo").to_witness())],
+        ..default()
+      }),
+      index: 0,
+    };
+
+    server.mine_blocks(1);
+
+    let visible_parent = InscriptionId {
+      txid: server.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(2, 0, 0, inscription("image/png", "bar").to_witness())],
+        ..default()
+      }),
+      index: 0,
+    };
+
+    server.mine_blocks(1);
+
+    server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[
+        (2, 1, 0, Default::default()),
+        (
+          3,
+          0,
+          0,
+          Inscription {
+            content_type: Some("text/plain".into()),
+            body: Some("baz".into()),
+            parents: vec![hidden_parent.value()],
+            ..default()
+          }
+          .to_witness(),
+        ),
+      ],
+      outputs: 2,
+      output_values: &[50 * COIN_VALUE, 50 * COIN_VALUE],
+      ..default()
+    });
+
+    server.mine_blocks(1);
+
+    server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[
+        (3, 1, 0, Default::default()),
+        (
+          4,
+          0,
+          0,
+          Inscription {
+            content_type: Some("text/plain".into()),
+            body: Some("qux".into()),
+            parents: vec![visible_parent.value()],
+            ..default()
+          }
+          .to_witness(),
+        ),
+      ],
+      outputs: 2,
+      output_values: &[50 * COIN_VALUE, 50 * COIN_VALUE],
+      ..default()
+    });
+
+    server.mine_blocks(1);
+
+    server.assert_response_regex(
+      "/collections",
+      StatusCode::OK,
+      format!(
+        ".*<h1>Collections</h1>\n<div class=thumbnails>\n  <a href=/inscription/{visible_parent}>.*</a>\n</div>.*"
+      ),
+    );
+  }
+
+  #[test]
   fn responses_are_gzipped() {
     let server = TestServer::new();
 
@@ -5095,7 +6406,7 @@ next
 
     let mut headers = HeaderMap::new();
 
-    headers.insert(header::ACCEPT_ENCODING, "br".parse().unwrap());
+    headers.insert(header::ACCEPT_ENCODING, BROTLI.parse().unwrap());
 
     let response = reqwest::blocking::Client::builder()
       .default_headers(headers)
@@ -5108,7 +6419,7 @@ next
 
     assert_eq!(
       response.headers().get(header::CONTENT_ENCODING).unwrap(),
-      "br"
+      BROTLI
     );
   }
 
@@ -5232,6 +6543,80 @@ next
   }
 
   #[test]
+  fn inscription_with_and_without_gallery_page() {
+    let server = TestServer::builder().chain(Chain::Regtest).build();
+    server.mine_blocks(1);
+
+    let empty_gallery_txid = server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(1, 0, 0, inscription("text/plain", "hello").to_witness())],
+      ..default()
+    });
+
+    server.mine_blocks(1);
+
+    let empty_gallery_id = InscriptionId {
+      txid: empty_gallery_txid,
+      index: 0,
+    };
+
+    server.assert_response_regex(
+      format!("/gallery/{empty_gallery_id}"),
+      StatusCode::OK,
+      ".*<h3>No gallery items</h3>.*",
+    );
+
+    let item_txid = server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(2, 0, 0, inscription("text/plain", "item").to_witness())],
+      ..default()
+    });
+
+    server.mine_blocks(1);
+
+    let item_id = InscriptionId {
+      txid: item_txid,
+      index: 0,
+    };
+
+    let gallery_txid = server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(
+        3,
+        0,
+        0,
+        Inscription {
+          content_type: Some("text/plain".into()),
+          body: Some("gallery".into()),
+          properties: Properties {
+            gallery: vec![Item {
+              id: Some(item_id),
+              ..default()
+            }],
+            ..default()
+          }
+          .to_inline_cbor(),
+          ..default()
+        }
+        .to_witness(),
+      )],
+      ..default()
+    });
+
+    server.mine_blocks(1);
+
+    let gallery_id = InscriptionId {
+      txid: gallery_txid,
+      index: 0,
+    };
+
+    server.assert_response_regex(
+      format!("/gallery/{gallery_id}"),
+      StatusCode::OK,
+      format!(
+        ".*<title>Inscription \\d+ Gallery</title>.*<h1><a href=/inscription/{gallery_id}>Inscription \\d+</a> Gallery</h1>.*<div class=thumbnails>.*<a href=/gallery/{gallery_id}/0><iframe .* src=/preview/{item_id}></iframe></a>.*",
+      ),
+    );
+  }
+
+  #[test]
   fn inscriptions_page_shows_max_four_children() {
     let server = TestServer::builder().chain(Chain::Regtest).build();
     server.mine_blocks(1);
@@ -5328,6 +6713,85 @@ next
 .*<a href=/inscription/.*><iframe .* src=/preview/.*></iframe></a>.*
     <div class=center>
       <a href=/children/{parent_inscription_id}>all \\(5\\)</a>
+    </div>.*"
+      ),
+    );
+  }
+
+  #[test]
+  fn inscriptions_page_shows_max_four_gallery_items() {
+    let server = TestServer::builder().chain(Chain::Regtest).build();
+
+    let mut item_ids = Vec::new();
+
+    for i in 0..5 {
+      server.mine_blocks(1);
+
+      item_ids.push(InscriptionId {
+        txid: server.core.broadcast_tx(TransactionTemplate {
+          inputs: &[(
+            i + 1,
+            0,
+            0,
+            inscription("text/plain", "gallery item").to_witness(),
+          )],
+          ..default()
+        }),
+        index: 0,
+      });
+    }
+
+    let gallery_items = item_ids
+      .into_iter()
+      .map(|id| Item {
+        id: Some(id),
+        ..default()
+      })
+      .collect::<Vec<_>>();
+
+    let properties = Properties {
+      attributes: Attributes::default(),
+      gallery: gallery_items,
+      txids: Vec::new(),
+    };
+
+    server.mine_blocks(1);
+
+    let gallery_txid = server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(
+        6,
+        0,
+        0,
+        Inscription {
+          content_type: Some("text/plain".into()),
+          body: Some("gallery".into()),
+          properties: properties.to_inline_cbor(),
+          ..default()
+        }
+        .to_witness(),
+      )],
+      ..default()
+    });
+
+    server.mine_blocks(1);
+
+    let gallery_id = InscriptionId {
+      txid: gallery_txid,
+      index: 0,
+    };
+
+    server.assert_response_regex(
+      format!("/inscription/{gallery_id}"),
+      StatusCode::OK,
+      format!(
+        ".*<title>Inscription \\d+</title>.*
+.*<dt>gallery</dt>.*
+.*<a href=/gallery/{gallery_id}/.*><iframe .* src=/preview/.*></iframe></a>.*
+.*<a href=/gallery/{gallery_id}/.*><iframe .* src=/preview/.*></iframe></a>.*
+.*<a href=/gallery/{gallery_id}/.*><iframe .* src=/preview/.*></iframe></a>.*
+.*<a href=/gallery/{gallery_id}/.*><iframe .* src=/preview/.*></iframe></a>.*
+    <div class=center>
+      <a href=/gallery/{gallery_id}>all \\(5\\)</a>
     </div>.*"
       ),
     );
@@ -6122,7 +7586,7 @@ next
     let second_inscription_id = InscriptionId { txid, index: 1 };
     let outpoint: OutPoint = OutPoint { txid, vout: 0 };
 
-    let utxo_recursive = server.get_json::<api::UtxoRecursive>(format!("/r/utxo/{}", outpoint));
+    let utxo_recursive = server.get_json::<api::UtxoRecursive>(format!("/r/utxo/{outpoint}"));
 
     pretty_assert_eq!(
       utxo_recursive,
@@ -6166,7 +7630,7 @@ next
     let inscription_id = InscriptionId { txid, index: 0 };
     let outpoint: OutPoint = OutPoint { txid, vout: 0 };
 
-    let utxo_recursive = server.get_json::<api::UtxoRecursive>(format!("/r/utxo/{}", outpoint));
+    let utxo_recursive = server.get_json::<api::UtxoRecursive>(format!("/r/utxo/{outpoint}"));
 
     pretty_assert_eq!(
       utxo_recursive,
@@ -6273,10 +7737,47 @@ next
       Some(ids[110])
     );
 
-    assert!(server
-      .get_json::<api::SatInscription>("/r/sat/5000000000/at/111")
-      .id
-      .is_none());
+    assert!(
+      server
+        .get_json::<api::SatInscription>("/r/sat/5000000000/at/111")
+        .id
+        .is_none()
+    );
+
+    assert_eq!(
+      server
+        .get("/r/sat/5000000000/at/0")
+        .headers()
+        .get(header::CACHE_CONTROL),
+      None,
+    );
+
+    assert_eq!(
+      server
+        .get("/r/sat/5000000000/at/0/content")
+        .headers()
+        .get(header::CACHE_CONTROL)
+        .unwrap(),
+      "public, max-age=1209600, immutable",
+    );
+
+    assert_eq!(
+      server
+        .get("/r/sat/5000000000/at/-1")
+        .headers()
+        .get(header::CACHE_CONTROL)
+        .unwrap(),
+      "no-store",
+    );
+
+    assert_eq!(
+      server
+        .get("/r/sat/5000000000/at/-1/content")
+        .headers()
+        .get(header::CACHE_CONTROL)
+        .unwrap(),
+      "no-store",
+    );
   }
 
   #[test]
@@ -6343,6 +7844,80 @@ next
 
     let children_json =
       server.get_json::<api::Children>(format!("/r/children/{parent_inscription_id}/1"));
+
+    assert_eq!(children_json.ids.len(), 11);
+    assert_eq!(children_json.ids[0], hundred_first_child_inscription_id);
+    assert_eq!(children_json.ids[10], hundred_eleventh_child_inscription_id);
+    assert!(!children_json.more);
+    assert_eq!(children_json.page, 1);
+  }
+
+  #[test]
+  fn children_json_endpoint() {
+    let server = TestServer::builder().chain(Chain::Regtest).build();
+    server.mine_blocks(1);
+
+    let parent_txid = server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(1, 0, 0, inscription("text/plain", "hello").to_witness())],
+      ..default()
+    });
+
+    let parent_inscription_id = InscriptionId {
+      txid: parent_txid,
+      index: 0,
+    };
+
+    server.assert_response(
+      format!("/children/{parent_inscription_id}"),
+      StatusCode::NOT_FOUND,
+      &format!("inscription {parent_inscription_id} not found"),
+    );
+
+    server.mine_blocks(1);
+
+    let children_json =
+      server.get_json::<api::Children>(format!("/children/{parent_inscription_id}"));
+    assert_eq!(children_json.ids.len(), 0);
+    assert!(!children_json.more);
+    assert_eq!(children_json.page, 0);
+
+    let mut builder = script::Builder::new();
+    for _ in 0..111 {
+      builder = Inscription {
+        content_type: Some("text/plain".into()),
+        body: Some("hello".into()),
+        parents: vec![parent_inscription_id.value()],
+        unrecognized_even_field: false,
+        ..default()
+      }
+      .append_reveal_script_to_builder(builder);
+    }
+
+    let witness = Witness::from_slice(&[builder.into_bytes(), Vec::new()]);
+
+    let txid = server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(2, 0, 0, witness), (2, 1, 0, Default::default())],
+      ..default()
+    });
+
+    server.mine_blocks(1);
+
+    let first_child_inscription_id = InscriptionId { txid, index: 0 };
+    let hundredth_child_inscription_id = InscriptionId { txid, index: 99 };
+    let hundred_first_child_inscription_id = InscriptionId { txid, index: 100 };
+    let hundred_eleventh_child_inscription_id = InscriptionId { txid, index: 110 };
+
+    let children_json =
+      server.get_json::<api::Children>(format!("/children/{parent_inscription_id}"));
+
+    assert_eq!(children_json.ids.len(), 100);
+    assert_eq!(children_json.ids[0], first_child_inscription_id);
+    assert_eq!(children_json.ids[99], hundredth_child_inscription_id);
+    assert!(children_json.more);
+    assert_eq!(children_json.page, 0);
+
+    let children_json =
+      server.get_json::<api::Children>(format!("/children/{parent_inscription_id}/1"));
 
     assert_eq!(children_json.ids.len(), 11);
     assert_eq!(children_json.ids[0], hundred_first_child_inscription_id);
@@ -6671,6 +8246,12 @@ next
       StatusCode::OK,
       r".*<a href=/inscription/[[:xdigit:]]{64}i0>.*</a>.*",
     );
+
+    server.assert_response_regex(
+      "/inscriptions/block/102/2",
+      StatusCode::OK,
+      r".*<div class=thumbnails>\s*</div>.*",
+    );
   }
 
   #[test]
@@ -6877,6 +8458,33 @@ next
 
     server.assert_response(format!("/content/{id}"), StatusCode::OK, "foo");
     server_with_proxy.assert_response(format!("/content/{id}"), StatusCode::OK, "foo");
+  }
+
+  #[test]
+  fn service_worker_script_requests_are_forbidden() {
+    let server = TestServer::builder().chain(Chain::Regtest).build();
+
+    server.mine_blocks(1);
+
+    let txid = server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(1, 0, 0, inscription("text/javascript", "foo").to_witness())],
+      ..default()
+    });
+
+    server.mine_blocks(1);
+
+    let id = InscriptionId { txid, index: 0 };
+
+    server.assert_response(format!("/content/{id}"), StatusCode::OK, "foo");
+
+    let response = reqwest::blocking::Client::new()
+      .get(server.join_url(&format!("/content/{id}")))
+      .header("service-worker", "script")
+      .send()
+      .unwrap();
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.text().unwrap(), "service workers are forbidden");
   }
 
   #[test]
@@ -7331,15 +8939,17 @@ next
   fn authentication_requires_username_and_password() {
     assert!(Arguments::try_parse_from(["ord", "--server-username", "server", "foo"]).is_err());
     assert!(Arguments::try_parse_from(["ord", "--server-password", "server", "bar"]).is_err());
-    assert!(Arguments::try_parse_from([
-      "ord",
-      "--server-username",
-      "foo",
-      "--server-password",
-      "bar",
-      "server"
-    ])
-    .is_ok());
+    assert!(
+      Arguments::try_parse_from([
+        "ord",
+        "--server-username",
+        "foo",
+        "--server-password",
+        "bar",
+        "server"
+      ])
+      .is_ok()
+    );
   }
 
   #[test]
@@ -7543,13 +9153,24 @@ next
   }
 
   #[test]
-  fn satscard_form_redirects_to_query() {
+  fn satscard_form_with_coinkite_url_redirects_to_query() {
     TestServer::new().assert_redirect(
       &format!(
         "/satscard?url={}",
-        urlencoding::encode(satscard::tests::URL)
+        urlencoding::encode(satscard::tests::COINKITE_URL)
       ),
-      &format!("/satscard?{}", satscard::tests::query_parameters()),
+      &format!("/satscard?{}", satscard::tests::coinkite_fragment()),
+    );
+  }
+
+  #[test]
+  fn satscard_form_with_ordinals_url_redirects_to_query() {
+    TestServer::new().assert_redirect(
+      &format!(
+        "/satscard?url={}",
+        urlencoding::encode(satscard::tests::ORDINALS_URL)
+      ),
+      &format!("/satscard?{}", satscard::tests::ordinals_query()),
     );
   }
 
@@ -7585,26 +9206,50 @@ next
       .chain(Chain::Mainnet)
       .build()
       .assert_html(
-        format!("/satscard?{}", satscard::tests::query_parameters()),
+        format!("/satscard?{}", satscard::tests::coinkite_fragment()),
         SatscardHtml {
-          satscard: Some((satscard::tests::satscard(), None)),
+          satscard: Some((satscard::tests::coinkite_satscard(), None)),
         },
       );
   }
 
   #[test]
-  fn satscard_display_with_address_index_empty() {
+  fn satscard_coinkite_display_with_address_index_empty() {
     TestServer::builder()
       .chain(Chain::Mainnet)
       .index_addresses()
       .build()
       .assert_html(
-        format!("/satscard?{}", satscard::tests::query_parameters()),
+        format!("/satscard?{}", satscard::tests::coinkite_fragment()),
         SatscardHtml {
           satscard: Some((
-            satscard::tests::satscard(),
+            satscard::tests::coinkite_satscard(),
             Some(AddressHtml {
-              address: satscard::tests::address(),
+              address: satscard::tests::coinkite_address(),
+              header: false,
+              inscriptions: Some(Vec::new()),
+              outputs: Vec::new(),
+              runes_balances: None,
+              sat_balance: 0,
+            }),
+          )),
+        },
+      );
+  }
+
+  #[test]
+  fn satscard_ordinals_display_with_address_index_empty() {
+    TestServer::builder()
+      .chain(Chain::Mainnet)
+      .index_addresses()
+      .build()
+      .assert_html(
+        format!("/satscard?{}", satscard::tests::ordinals_query()),
+        SatscardHtml {
+          satscard: Some((
+            satscard::tests::ordinals_satscard(),
+            Some(AddressHtml {
+              address: satscard::tests::ordinals_address(),
               header: false,
               inscriptions: Some(Vec::new()),
               outputs: Vec::new(),
@@ -7622,7 +9267,7 @@ next
       .chain(Chain::Testnet)
       .build()
       .assert_response(
-        format!("/satscard?{}", satscard::tests::query_parameters()),
+        format!("/satscard?{}", satscard::tests::coinkite_fragment()),
         StatusCode::BAD_REQUEST,
         "invalid satscard query parameters: address recovery failed",
       );
@@ -7693,6 +9338,327 @@ next
       "/r/sat/0/at/0/content",
       StatusCode::NOT_FOUND,
       "this server has no sat index",
+    );
+  }
+
+  #[test]
+  fn offers_are_accepted() {
+    let server = TestServer::builder().server_flag("--accept-offers").build();
+
+    let psbt0 = base64_encode(
+      &Psbt {
+        unsigned_tx: Transaction {
+          version: Version(0),
+          lock_time: LockTime::ZERO,
+          input: Vec::new(),
+          output: Vec::new(),
+        },
+        version: 0,
+        xpub: BTreeMap::new(),
+        proprietary: BTreeMap::new(),
+        unknown: BTreeMap::new(),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+      }
+      .serialize(),
+    );
+
+    let response = server.post("offer", &psbt0, StatusCode::OK);
+
+    assert_eq!(response.text().unwrap(), "");
+
+    let offers = server.get_json::<api::Offers>("/offers");
+
+    assert_eq!(
+      offers,
+      api::Offers {
+        offers: vec![psbt0.clone()],
+      },
+    );
+
+    let psbt1 = base64_encode(
+      &Psbt {
+        unsigned_tx: Transaction {
+          version: Version(1),
+          lock_time: LockTime::ZERO,
+          input: Vec::new(),
+          output: Vec::new(),
+        },
+        version: 0,
+        xpub: BTreeMap::new(),
+        proprietary: BTreeMap::new(),
+        unknown: BTreeMap::new(),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+      }
+      .serialize(),
+    );
+
+    let response = server.post("offer", &psbt1, StatusCode::OK);
+
+    assert_eq!(response.text().unwrap(), "");
+
+    let offers = server.get_json::<api::Offers>("/offers");
+
+    assert_eq!(
+      offers,
+      api::Offers {
+        offers: vec![psbt0, psbt1],
+      },
+    );
+  }
+
+  #[test]
+  fn offers_are_rejected_if_not_valid_psbts() {
+    let server = TestServer::builder().server_flag("--accept-offers").build();
+    server.post("offer", "0", StatusCode::BAD_REQUEST);
+  }
+
+  #[test]
+  fn offer_acceptance_requires_accept_offers_flag() {
+    let server = TestServer::builder().build();
+
+    let psbt = base64_encode(
+      &Psbt {
+        unsigned_tx: Transaction {
+          version: Version(0),
+          lock_time: LockTime::ZERO,
+          input: Vec::new(),
+          output: Vec::new(),
+        },
+        version: 0,
+        xpub: BTreeMap::new(),
+        proprietary: BTreeMap::new(),
+        unknown: BTreeMap::new(),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+      }
+      .serialize(),
+    );
+
+    server.post("offer", &psbt, StatusCode::NOT_FOUND);
+  }
+
+  #[test]
+  fn offer_acceptance_does_not_require_json_api() {
+    let server = TestServer::builder()
+      .server_flag("--disable-json-api")
+      .server_flag("--accept-offers")
+      .build();
+
+    let psbt = base64_encode(
+      &Psbt {
+        unsigned_tx: Transaction {
+          version: Version(0),
+          lock_time: LockTime::ZERO,
+          input: Vec::new(),
+          output: Vec::new(),
+        },
+        version: 0,
+        xpub: BTreeMap::new(),
+        proprietary: BTreeMap::new(),
+        unknown: BTreeMap::new(),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+      }
+      .serialize(),
+    );
+
+    server.post("offer", &psbt, StatusCode::OK);
+  }
+
+  #[test]
+  fn offer_size_is_limited() {
+    let server = TestServer::builder().server_flag("--accept-offers").build();
+
+    let psbt = base64_encode(
+      &Psbt {
+        unsigned_tx: Transaction {
+          version: Version(0),
+          lock_time: LockTime::ZERO,
+          input: Vec::new(),
+          output: vec![TxOut {
+            value: Amount::from_sat(1),
+            script_pubkey: ScriptBuf::builder()
+              .push_slice::<&PushBytes>(vec![0; 2 * MEBIBYTE].as_slice().try_into().unwrap())
+              .into_script(),
+          }],
+        },
+        version: 0,
+        xpub: BTreeMap::new(),
+        proprietary: BTreeMap::new(),
+        unknown: BTreeMap::new(),
+        inputs: Vec::new(),
+        outputs: vec![bitcoin::psbt::Output::default()],
+      }
+      .serialize(),
+    );
+
+    server.post("offer", &psbt, StatusCode::PAYLOAD_TOO_LARGE);
+  }
+
+  #[test]
+  fn missing_returns_missing_inscription_ids() {
+    let server = TestServer::builder().chain(Chain::Regtest).build();
+
+    server.mine_blocks(1);
+
+    let txid = server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(1, 0, 0, inscription("text/plain", "foo").to_witness())],
+      ..default()
+    });
+
+    server.mine_blocks(1);
+
+    let existing = InscriptionId { txid, index: 0 };
+
+    let missing_id = "0000000000000000000000000000000000000000000000000000000000000000i0"
+      .parse::<InscriptionId>()
+      .unwrap();
+
+    let result = server.post_json::<Vec<InscriptionId>>("missing", &vec![existing, missing_id]);
+
+    assert_eq!(result, vec![missing_id]);
+  }
+
+  #[test]
+  fn missing_returns_empty_when_all_exist() {
+    let server = TestServer::builder().chain(Chain::Regtest).build();
+
+    server.mine_blocks(1);
+
+    let txid = server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(1, 0, 0, inscription("text/plain", "foo").to_witness())],
+      ..default()
+    });
+
+    server.mine_blocks(1);
+
+    let existing = InscriptionId { txid, index: 0 };
+
+    let result = server.post_json::<Vec<InscriptionId>>("missing", &vec![existing]);
+
+    assert!(result.is_empty());
+  }
+
+  #[test]
+  fn post_bodies_are_limited_when_json_api_is_disabled() {
+    let server = TestServer::builder()
+      .server_flag("--disable-json-api")
+      .build();
+
+    let client = reqwest::blocking::Client::new();
+
+    let response = client
+      .post(server.join_url("outputs"))
+      .header(header::CONTENT_TYPE, "application/json")
+      .body(" ".repeat(2 * MEBIBYTE + 1))
+      .send()
+      .unwrap();
+
+    assert_eq!(
+      response.status(),
+      StatusCode::PAYLOAD_TOO_LARGE,
+      "{}",
+      response.text().unwrap(),
+    );
+
+    let response = client
+      .post(server.join_url("inscriptions"))
+      .header(header::CONTENT_TYPE, "application/json")
+      .body(" ".repeat(2 * MEBIBYTE + 1))
+      .send()
+      .unwrap();
+
+    assert_eq!(
+      response.status(),
+      StatusCode::PAYLOAD_TOO_LARGE,
+      "{}",
+      response.text().unwrap(),
+    );
+  }
+
+  #[test]
+  fn batch_limit_rejects_oversized_outputs_request() {
+    let server = TestServer::builder()
+      .server_option("--batch-limit", "1")
+      .build();
+
+    server.assert_post_json_error(
+      "outputs",
+      &vec![OutPoint::null(), OutPoint::null()],
+      StatusCode::BAD_REQUEST,
+      "request for 2 items exceeds batch limit of 1",
+    );
+  }
+
+  #[test]
+  fn batch_limit_rejects_oversized_inscriptions_request() {
+    let server = TestServer::builder()
+      .server_option("--batch-limit", "1")
+      .build();
+
+    server.assert_post_json_error(
+      "inscriptions",
+      &vec![inscription_id(1), inscription_id(2)],
+      StatusCode::BAD_REQUEST,
+      "request for 2 items exceeds batch limit of 1",
+    );
+  }
+
+  #[test]
+  fn batch_limit_rejects_oversized_missing_request() {
+    let server = TestServer::builder()
+      .server_option("--batch-limit", "1")
+      .build();
+
+    server.assert_post_json_error(
+      "missing",
+      &vec![inscription_id(1), inscription_id(2)],
+      StatusCode::BAD_REQUEST,
+      "request for 2 items exceeds batch limit of 1",
+    );
+  }
+
+  #[test]
+  fn batch_limit_is_loaded_from_settings() {
+    let server = TestServer::builder().config("batch_limit: 1").build();
+
+    server.assert_post_json_error(
+      "missing",
+      &vec![inscription_id(1), inscription_id(2)],
+      StatusCode::BAD_REQUEST,
+      "request for 2 items exceeds batch limit of 1",
+    );
+  }
+
+  #[test]
+  fn batch_limit_allows_requests_at_limit() {
+    let server = TestServer::builder()
+      .server_option("--batch-limit", "1")
+      .build();
+
+    let result = server.post_json::<Vec<InscriptionId>>("missing", &vec![inscription_id(1)]);
+
+    assert_eq!(result, vec![inscription_id(1)]);
+  }
+
+  #[test]
+  fn outputs_rejects_null_and_unbound_outpoints() {
+    let server = TestServer::new();
+
+    server.assert_post_json_error(
+      "outputs",
+      &vec![OutPoint::null()],
+      StatusCode::BAD_REQUEST,
+      "outpoint 0000000000000000000000000000000000000000000000000000000000000000:4294967295 may not be queried in batch",
+    );
+
+    server.assert_post_json_error(
+      "outputs",
+      &vec![unbound_outpoint()],
+      StatusCode::BAD_REQUEST,
+      "outpoint 0000000000000000000000000000000000000000000000000000000000000000:0 may not be queried in batch",
     );
   }
 }

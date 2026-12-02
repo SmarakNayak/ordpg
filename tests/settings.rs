@@ -6,6 +6,7 @@ fn default() {
     .integration_test(false)
     .stdout_regex(
       r#"\{
+  "batch_limit": null,
   "bitcoin_data_dir": ".*(Bitcoin|bitcoin)",
   "bitcoin_rpc_limit": 12,
   "bitcoin_rpc_password": null,
@@ -13,8 +14,6 @@ fn default() {
   "bitcoin_rpc_username": null,
   "chain": "mainnet",
   "commit_interval": 5000,
-  "savepoint_interval": 10,
-  "max_savepoints": 2,
   "config": null,
   "config_dir": null,
   "cookie_file": ".*\.cookie",
@@ -29,7 +28,9 @@ fn default() {
   "index_sats": false,
   "index_transactions": false,
   "integration_test": false,
+  "max_savepoints": 2,
   "no_index_inscriptions": false,
+  "savepoint_interval": 10,
   "server_password": null,
   "server_url": null,
   "server_username": null

@@ -1,6 +1,13 @@
-# JSON-API
+JSON API
+========
 
-By default, the `ord server` gives access to endpoints that return JSON instead of HTML if you set the HTTP `Accept: application/json` header. The structure of these objects closely follows what is shown in the HTML.  These endpoints are:
+By default, the `ord server` gives access to endpoints that return JSON instead
+of HTML if you set the HTTP `Accept: application/json` header. The structure of
+these objects closely follows what is shown in the HTML.  These endpoints are:
+
+Several endpoints are denial-of-service vectors. See
+[Security](../security.md#denial-of-service) before exposing a server to the
+public.
 
 ## Endpoints
 
@@ -18,7 +25,7 @@ List all assets of an address. Requires index with `--index-addresses` flag.
 
 ```bash
 curl -s -H "Accept: application/json" \
-  http://0.0.0.0:80/address/bc1pdrm7tcyk4k6c3cdcjwkp49jmfrwmtvt0dvqyy7y4qp79tgks4lmqdpj6rw
+  http://0.0.0.0/address/bc1pdrm7tcyk4k6c3cdcjwkp49jmfrwmtvt0dvqyy7y4qp79tgks4lmqdpj6rw
 ```
 
 ```json
@@ -99,7 +106,7 @@ Returns info about the specified block.
 
 ```bash
 curl -s -H "Accept: application/json" \
-  http://0.0.0.0:80/block/000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f
+  http://0.0.0.0/block/000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f
 ```
 
 ```json
@@ -148,7 +155,7 @@ Returns info about the specified block.
 
 ```bash
 curl -s -H "Accept: application/json" \
-  http://0.0.0.0:80/block/0
+  http://0.0.0.0/block/0
 ```
 
 ```json
@@ -197,7 +204,7 @@ Returns the height of the latest block.
 
 ```bash
 curl -s -H "Accept: application/json" \
-  http://0.0.0.0:80/blockcount
+  http://0.0.0.0/blockcount
 ```
 
 ```json
@@ -219,7 +226,7 @@ Returns blockhash for the latest block.
 
 ```bash
 curl -s -H "Accept: application/json" \
-  http://0.0.0.0:80/blockhash
+  http://0.0.0.0/blockhash
 ```
 
 ```text
@@ -242,7 +249,7 @@ Returns blockhash of specified block.
 
 ```bash
 curl -s -H "Accept: application/json" \
-  http://0.0.0.0:80/blockhash/840000
+  http://0.0.0.0/blockhash/840000
 ```
 
 ```text
@@ -264,7 +271,7 @@ Returns the height of the latest block.
 
 ```bash
 curl -s -H "Accept: application/json" \
-  http://0.0.0.0:80/blockheight
+  http://0.0.0.0/blockheight
 ```
 
 ```json
@@ -286,7 +293,7 @@ Returns the height of the latest block, the blockhashes of the last 100 blocks, 
 
 ```bash
 curl -s -H "Accept: application/json" \
-  http://0.0.0.0:80/blocks
+  http://0.0.0.0/blocks
 ```
 
 ```json
@@ -464,7 +471,7 @@ Returns the UNIX timestamp of when the latest block was mined.
 
 ```bash
 curl -s -H "Accept: application/json" \
-  http://0.0.0.0:80/blocktime
+  http://0.0.0.0/blocktime
 ```
 
 ```json
@@ -475,7 +482,7 @@ curl -s -H "Accept: application/json" \
 <details>
   <summary>
     <code>GET</code>
-    <code><b>/decode/&lt;TRANSCATION_ID&gt;</b></code>
+    <code><b>/decode/&lt;TRANSACTION_ID&gt;</b></code>
   </summary>
 
 ### Description
@@ -486,7 +493,7 @@ Decode a transaction, congruent to the `ord decode` command
 
 ```bash
 curl -s -H "Accept: application/json" \
-  http://0.0.0.0:80/decode/6fb976ab49dcec017f1e201e84395983204ae1a7c2abf7ced0a85d692e442799
+  http://0.0.0.0/decode/6fb976ab49dcec017f1e201e84395983204ae1a7c2abf7ced0a85d692e442799
 ```
 
 ```json
@@ -1325,6 +1332,119 @@ curl -s -H "Accept: application/json" \
 <details>
   <summary>
     <code>GET</code>
+    <code><b>/galleries</b></code>
+  </summary>
+
+### Description
+
+Get a paginated list of gallery inscriptions.
+
+### Example
+
+```bash
+curl -s -H "Accept: application/json" \
+  http://0.0.0.0/galleries
+```
+
+```json
+{
+  "ids": [
+    "6fb976ab49dcec017f1e201e84395983204ae1a7c2abf7ced0a85d692e442799i0",
+    "26482871f33f1051f450f2da9af275794c0b5f1c61ebf35e4467fb42c2813403i0"
+  ],
+  "more": false,
+  "page_index": 0
+}
+```
+</details>
+
+<details>
+  <summary>
+    <code>GET</code>
+    <code><b>/galleries/&lt;PAGE&gt;</b></code>
+  </summary>
+
+### Description
+
+Pagination allows you to choose which page of 100 galleries to return.
+
+### Example
+
+```bash
+curl -s -H "Accept: application/json" \
+  http://0.0.0.0/galleries/1
+```
+
+```json
+{
+  "ids": [
+    "ab924ff229beca227bf40221faf492a20b5e2ee4f084524c84a5f98b80fe527fi0"
+  ],
+  "more": false,
+  "page_index": 1
+}
+```
+</details>
+
+<details>
+  <summary>
+    <code>GET</code>
+    <code><b>/gallery/&lt;INSCRIPTION_ID&gt;</b></code>
+  </summary>
+
+### Description
+
+Get the first 100 items of a gallery inscription.
+
+### Example
+
+```bash
+curl -s -H "Accept: application/json" \
+  http://0.0.0.0/gallery/6fb976ab49dcec017f1e201e84395983204ae1a7c2abf7ced0a85d692e442799i0
+```
+
+```json
+{
+  "ids": [
+    "ab924ff229beca227bf40221faf492a20b5e2ee4f084524c84a5f98b80fe527fi0"
+  ],
+  "more": false,
+  "page": 0
+}
+```
+</details>
+
+<details>
+  <summary>
+    <code>GET</code>
+    <code><b>/gallery/&lt;INSCRIPTION_ID&gt;/&lt;PAGE&gt;</b></code>
+  </summary>
+
+### Description
+
+Get a specific page of 100 items of a gallery inscription.
+
+### Example
+
+```bash
+curl -s -H "Accept: application/json" \
+  http://0.0.0.0/gallery/6fb976ab49dcec017f1e201e84395983204ae1a7c2abf7ced0a85d692e442799i0/1
+```
+
+```json
+{
+  "ids": [
+    "26482871f33f1051f450f2da9af275794c0b5f1c61ebf35e4467fb42c2813403i0"
+  ],
+  "more": false,
+  "page": 1
+}
+```
+</details>
+
+<details>
+  <summary>
+    <code>GET</code>
     <code><b>/inscription/&lt;INSCRIPTION_ID&gt;</b></code>
   </summary>
 
@@ -1336,7 +1456,7 @@ Fetch details about a specific inscription by its ID.
 
 ```bash
 curl -s -H "Accept: application/json" /
-  http://0.0.0.0:80/inscription/6fb976ab49dcec017f1e201e84395983204ae1a7c2abf7ced0a85d692e442799i0
+  http://0.0.0.0/inscription/6fb976ab49dcec017f1e201e84395983204ae1a7c2abf7ced0a85d692e442799i0
 ```
 
 ```json
@@ -1354,10 +1474,30 @@ curl -s -H "Accept: application/json" /
   "fee": 322,
   "height": 767430,
   "id": "6fb976ab49dcec017f1e201e84395983204ae1a7c2abf7ced0a85d692e442799i0",
+  "metaprotocol": "LOL-420",
   "next": "26482871f33f1051f450f2da9af275794c0b5f1c61ebf35e4467fb42c2813403i0",
   "number": 0,
   "parents": [],
   "previous": null,
+  "properties": {
+    "gallery": [
+      {
+        "id": "ab924ff229beca227bf40221faf492a20b5e2ee4f084524c84a5f98b80fe527fi0",
+        "attributes": {
+          "title": "goodbye",
+          "traits": {
+            "amazing": true
+          }
+        }
+      }
+    ],
+    "attributes": {
+      "title": "hello",
+      "traits": {
+        "color": "blue"
+      }
+    }
+  },
   "rune": null,
   "sat": null,
   "satpoint": "47c7260764af2ee17aa584d9c035f2e5429aefd96b8016cfe0e3f0bcf04869a3:0:0",
@@ -1381,7 +1521,7 @@ Returns the inscription information for the specified child.
 
 ```bash
 curl -s -H "Accept: application/json" \
-  http://0.0.0.0:80/inscription/b1ef66c2d1a047cbaa6260b74daac43813924378fe08ef8545da4cb79e8fcf00i0/0
+  http://0.0.0.0/inscription/b1ef66c2d1a047cbaa6260b74daac43813924378fe08ef8545da4cb79e8fcf00i0/0
 ```
 
 ```json
@@ -1429,7 +1569,7 @@ curl -s -X POST \
   -H "Accept: application/json" \
   -H "Content-Type: application/json" \
   -d '["ab924ff229beca227bf40221faf492a20b5e2ee4f084524c84a5f98b80fe527fi1", "ab924ff229beca227bf40221faf492a20b5e2ee4f084524c84a5f98b80fe527fi0"]' \
-  http://0.0.0.0:80/inscriptions
+  http://0.0.0.0/inscriptions
 ```
 
 ```json
@@ -1500,7 +1640,7 @@ Get a list of the latest 100 inscriptions.
 
 ```bash
 curl -s -H "Accept: application/json" \
-  http://0.0.0.0:80/inscriptions
+  http://0.0.0.0/inscriptions
 ```
 
 ```json
@@ -1627,7 +1767,7 @@ Pagination allows you to choose which page of 100 inscriptions to return.
 
 ```bash
 curl -s -H "Accept: application/json" \
-  http://0.0.0.0:80/inscriptions/9
+  http://0.0.0.0/inscriptions/9
 ```
 
 ```json
@@ -1754,7 +1894,7 @@ Get inscriptions for a specific block.
 
 ```bash
 curl -s -H "Accept: application/json" \
-  http://0.0.0.0:80/inscriptions/block/767430
+  http://0.0.0.0/inscriptions/block/767430
 ```
 
 ```json
@@ -1785,6 +1925,44 @@ See [wallet.md](wallet.md#installing-ord)
 
 <details>
  <summary>
+    <code>POST</code>
+    <code><b>/offer</b></code>
+ </summary>
+
+### Description
+
+Submit a PSBT offer. The body of the request is a base64 encoded PSBT.
+
+### Example
+
+```bash
+curl -s -X POST --data-binary @offer.psbt http://0.0.0.0/offer
+```
+</details>
+
+<details>
+ <summary>
+    <code>GET</code>
+    <code><b>/offers</b></code>
+ </summary>
+
+### Description
+
+Get submitted PSBT offers. Returns an array of base64 encoded PSBTs.
+
+### Example
+
+```bash
+curl -s -H "Accept: application/json" http://0.0.0.0/offers
+```
+
+```json
+["bG…gd==","aG…GQ"]
+```
+</details>
+
+<details>
+ <summary>
     <code>GET</code>
     <code><b>/output/&lt;OUTPOINT&gt;</b></code>
  </summary>
@@ -1797,7 +1975,7 @@ Returns information about a UTXO, including inscriptions within it.
 
 ```bash
 curl -s -H "Accept: application/json" \
-  http://0.0.0.0:80/output/bc4c30829a9564c0d58e6287195622b53ced54a25711d1b86be7cd3a70ef61ed:0
+  http://0.0.0.0/output/bc4c30829a9564c0d58e6287195622b53ced54a25711d1b86be7cd3a70ef61ed:0
 ```
 
 ```json
@@ -1834,7 +2012,7 @@ curl -s -X POST \
   -H "Accept: application/json" \
   -H "Content-Type: application/json" \
   -d '["bc4c30829a9564c0d58e6287195622b53ced54a25711d1b86be7cd3a70ef61ed:0", "bc4c30829a9564c0d58e6287195622b53ced54a25711d1b86be7cd3a70ef61ed:1"]' \
-  http://0.0.0.0:80/outputs
+  http://0.0.0.0/outputs
 ```
 
 ```json
@@ -1892,7 +2070,7 @@ Get UTXOs held by `<ADDRESS>`.
 
 ```bash
 curl -s -H "Accept: application/json" \
-  "http://0.0.0.0:80/outputs/358mMRwcxuCSkKheuVWaXHJBGKrXo3f6JW?type=cardinal"
+  "http://0.0.0.0/outputs/358mMRwcxuCSkKheuVWaXHJBGKrXo3f6JW?type=cardinal"
 ```
 
 ```json
@@ -2016,7 +2194,7 @@ Returns details for last 100 inscribed runes.  Requires index with `--index-rune
 
 ```bash
 curl -s -H "Accept: application/json" \
-  http://0.0.0.0:80/runes
+  http://0.0.0.0/runes
 ```
 
 ```json
@@ -3512,7 +3690,7 @@ Pagination allows you to specify which page of 100 runes you'd like to return.
 
 ```bash
 curl -s -H "Accept: application/json" \
-  http://0.0.0.0:80/runes/0
+  http://0.0.0.0/runes/0
 ```
 
 ```json
@@ -5008,7 +5186,7 @@ Returns details about a specific satoshi. Requires index with `--index-sats` fla
 
 ```bash
 curl -s -H "Accept: application/json" \
-  http://0.0.0.0:80/sat/2099994106992659
+  http://0.0.0.0/sat/2099994106992659
 ```
 
 ```json
@@ -5046,7 +5224,7 @@ Returns details about the server installation and index.
 
 ```bash
 curl -s -H "Accept: application/json" \
-  http://0.0.0.0:80/status
+  http://0.0.0.0/status
 ```
 
 ```json
@@ -5091,7 +5269,7 @@ Returns details about the specified transaction.
 
 ```bash
 curl -s -H "Accept: application/json" \
-  http://0.0.0.0:80/tx/99811de396ff10152cdfc9588d9750d0151501f081df2e56071c42dc3532b743
+  http://0.0.0.0/tx/99811de396ff10152cdfc9588d9750d0151501f081df2e56071c42dc3532b743
 ```
 
 ```json

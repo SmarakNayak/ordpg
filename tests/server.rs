@@ -1,4 +1,4 @@
-use {super::*, ciborium::value::Integer, ord::subcommand::wallet::send::Output};
+use {super::*, ciborium::value::Integer, ord::Properties, ord::subcommand::wallet::send::Output};
 
 #[test]
 fn run() {
@@ -18,10 +18,10 @@ fn run() {
   let mut child = command.spawn().unwrap();
 
   for attempt in 0.. {
-    if let Ok(response) = reqwest::blocking::get(format!("http://localhost:{port}/status")) {
-      if response.status() == 200 {
-        break;
-      }
+    if let Ok(response) = reqwest::blocking::get(format!("http://localhost:{port}/status"))
+      && response.status() == 200
+    {
+      break;
     }
 
     if attempt == 100 {
@@ -268,6 +268,7 @@ fn inscription_page() {
         value: Amount::from_sat(10000),
         script_pubkey: output.script_pubkey,
       }),
+      properties: Properties::default(),
       parents: Vec::new(),
       previous: None,
       rune: None,
@@ -283,6 +284,46 @@ fn inscription_page() {
         .parse::<DateTime<Utc>>()
         .unwrap(),
     },
+  );
+}
+
+#[test]
+fn inscription_page_uses_image_content_as_og_image() {
+  let core = mockcore::spawn();
+  let ord = TestServer::spawn(&core);
+
+  create_wallet(&core, &ord);
+
+  core.mine_blocks(1);
+
+  let output = CommandBuilder::new("wallet inscribe --fee-rate 1 --file foo.png")
+    .write("foo.png", "foo")
+    .core(&core)
+    .ord(&ord)
+    .run_and_deserialize_output::<Batch>();
+
+  core.mine_blocks(1);
+
+  let inscription = output.inscriptions[0].id;
+
+  ord.assert_response_regex(
+    format!("/inscription/{inscription}"),
+    format!(".*<meta property=og:image content='https://[^/]+/content/{inscription}'>.*"),
+  );
+}
+
+#[test]
+fn inscription_page_uses_favicon_as_og_image_for_non_image_content() {
+  let core = mockcore::spawn();
+  let ord = TestServer::spawn(&core);
+
+  create_wallet(&core, &ord);
+
+  let (inscription, _) = inscribe(&core, &ord);
+
+  ord.assert_response_regex(
+    format!("/inscription/{inscription}"),
+    ".*<meta property=og:image content='https://[^/]+/static/favicon.png'>.*",
   );
 }
 
@@ -601,6 +642,18 @@ fn expected_sat_time_is_rounded() {
 }
 
 #[test]
+fn sat_page_shows_luck() {
+  let core = mockcore::spawn();
+
+  core.mine_blocks(1);
+
+  TestServer::spawn_with_args(&core, &["--index-sats"]).assert_response_regex(
+    "/sat/0",
+    r#".*<dt>luck</dt><dd><span title="1 in 2048">11</span></dd>.*"#,
+  );
+}
+
+#[test]
 fn missing_credentials() {
   let core = mockcore::spawn();
 
@@ -727,11 +780,11 @@ fn run_no_sync() {
   core.mine_blocks(1);
 
   for attempt in 0.. {
-    if let Ok(response) = reqwest::blocking::get(format!("http://localhost:{port}/blockheight")) {
-      if response.status() == 200 {
-        assert_eq!(response.text().unwrap(), "1");
-        break;
-      }
+    if let Ok(response) = reqwest::blocking::get(format!("http://localhost:{port}/blockheight"))
+      && response.status() == 200
+    {
+      assert_eq!(response.text().unwrap(), "1");
+      break;
     }
 
     if attempt == 100 {
@@ -757,11 +810,11 @@ fn run_no_sync() {
   core.mine_blocks(2);
 
   for attempt in 0.. {
-    if let Ok(response) = reqwest::blocking::get(format!("http://localhost:{port}/blockheight")) {
-      if response.status() == 200 {
-        assert_eq!(response.text().unwrap(), "1");
-        break;
-      }
+    if let Ok(response) = reqwest::blocking::get(format!("http://localhost:{port}/blockheight"))
+      && response.status() == 200
+    {
+      assert_eq!(response.text().unwrap(), "1");
+      break;
     }
 
     if attempt == 100 {
@@ -795,10 +848,10 @@ fn authentication() {
   let mut child = command.spawn().unwrap();
 
   for attempt in 0.. {
-    if let Ok(response) = reqwest::blocking::get(format!("http://localhost:{port}")) {
-      if response.status() == 401 {
-        break;
-      }
+    if let Ok(response) = reqwest::blocking::get(format!("http://localhost:{port}"))
+      && response.status() == 401
+    {
+      break;
     }
 
     if attempt == 100 {
@@ -846,10 +899,10 @@ fn ctrl_c() {
     .spawn();
 
   for attempt in 0.. {
-    if let Ok(response) = reqwest::blocking::get(format!("http://localhost:{port}/blockcount")) {
-      if response.status() == 200 || response.text().unwrap() == *"3" {
-        break;
-      }
+    if let Ok(response) = reqwest::blocking::get(format!("http://localhost:{port}/blockcount"))
+      && (response.status() == 200 || response.text().unwrap() == *"3")
+    {
+      break;
     }
 
     if attempt == 100 {
@@ -885,10 +938,10 @@ fn ctrl_c() {
   .spawn();
 
   for attempt in 0.. {
-    if let Ok(response) = reqwest::blocking::get(format!("http://localhost:{port}/blockcount")) {
-      if response.status() == 200 || response.text().unwrap() == *"3" {
-        break;
-      }
+    if let Ok(response) = reqwest::blocking::get(format!("http://localhost:{port}/blockcount"))
+      && (response.status() == 200 || response.text().unwrap() == *"3")
+    {
+      break;
     }
 
     if attempt == 100 {

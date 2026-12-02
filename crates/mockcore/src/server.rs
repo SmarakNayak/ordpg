@@ -241,7 +241,7 @@ impl Api for Server {
     txid: Txid,
     vout: u32,
     _include_mempool: Option<bool>,
-  ) -> Result<Option<GetTxOutResult>, jsonrpc_core::Error> {
+  ) -> Result<Option<Value>, jsonrpc_core::Error> {
     let state = self.state();
 
     let Some(value) = state.utxos.get(&OutPoint { txid, vout }) else {
@@ -264,7 +264,7 @@ impl Api for Server {
 
     let script_pubkey = &tx.output[usize::try_from(vout).unwrap()].script_pubkey;
 
-    Ok(Some(GetTxOutResult {
+    let mut result = serde_json::to_value(GetTxOutResult {
       bestblock: BlockHash::all_zeros(),
       coinbase: false,
       confirmations: confirmations.unwrap().try_into().unwrap(),
@@ -279,7 +279,14 @@ impl Api for Server {
           .map(|addr| addr.into_unchecked()),
       },
       value: *value,
-    }))
+    })
+    .unwrap();
+
+    if *script_pubkey == ScriptBuf::new_p2a() {
+      result["scriptPubKey"]["type"] = "anchor".into();
+    }
+
+    Ok(Some(result))
   }
 
   fn get_wallet_info(&self) -> Result<GetWalletInfoResult, jsonrpc_core::Error> {
@@ -394,7 +401,17 @@ impl Api for Server {
     utxos.sort();
     utxos.reverse();
 
-    if output_value > input_value {
+    let estimated_fee = if let Some(fee_rate) = options.fee_rate {
+      let funded_vsize = transaction.vsize() as f64 + 68.0 / 4.0;
+      let funded_kwu = funded_vsize / 1000.0;
+      let fee = (funded_kwu * fee_rate.to_sat() as f64) as u64;
+      // we want to overestimate the fee to account for added inputs
+      fee * 10
+    } else {
+      0
+    };
+
+    if (output_value + estimated_fee) > input_value {
       for (value, outpoint) in utxos {
         if state.locked.contains(&outpoint) {
           continue;
@@ -421,12 +438,12 @@ impl Api for Server {
 
         input_value += value.to_sat();
 
-        if input_value > output_value {
+        if input_value > (output_value + estimated_fee) {
           break;
         }
       }
 
-      if output_value > input_value {
+      if (output_value + estimated_fee) > input_value {
         return Err(jsonrpc_core::Error {
           code: jsonrpc_core::ErrorCode::ServerError(-6),
           message: "insufficient funds".into(),
@@ -693,10 +710,10 @@ impl Api for Server {
 
     if verbose.unwrap_or(false) {
       match state.transactions.get(&txid) {
-        Some(transaction) => Ok(
-          serde_json::to_value(GetRawTransactionResult {
+        Some(transaction) => {
+          let mut result = serde_json::to_value(GetRawTransactionResult {
             in_active_chain: Some(true),
-            hex: Vec::new(),
+            hex: serialize(transaction),
             txid: Txid::all_zeros(),
             hash: Wtxid::all_zeros(),
             size: 0,
@@ -726,8 +743,16 @@ impl Api for Server {
             time: None,
             blocktime: None,
           })
-          .unwrap(),
-        ),
+          .unwrap();
+
+          for (n, output) in transaction.output.iter().enumerate() {
+            if output.script_pubkey == ScriptBuf::new_p2a() {
+              result["vout"][n]["scriptPubKey"]["type"] = "anchor".into();
+            }
+          }
+
+          Ok(result)
+        }
         None => Err(Self::not_found()),
       }
     } else {
@@ -1002,18 +1027,18 @@ impl Api for Server {
       );
     }
 
-    if let Some(sign) = sign {
-      if sign {
-        for input in psbt.inputs.iter_mut() {
-          let address = Address::from_script(
-            &input.witness_utxo.as_ref().unwrap().script_pubkey,
-            self.network,
-          )
-          .unwrap();
+    if let Some(sign) = sign
+      && sign
+    {
+      for input in psbt.inputs.iter_mut() {
+        let address = Address::from_script(
+          &input.witness_utxo.as_ref().unwrap().script_pubkey,
+          self.network,
+        )
+        .unwrap();
 
-          if self.state().is_wallet_address(&address) {
-            input.final_script_witness = Some(Witness::from_slice(&[&[0; 64]]));
-          }
+        if self.state().is_wallet_address(&address) {
+          input.final_script_witness = Some(Witness::from_slice(&[&[0; 64]]));
         }
       }
     }

@@ -1,12 +1,12 @@
 use {
   super::*,
   http_body_util::{BodyExt, Full},
-  hyper::{body::Bytes, Method, Request, Uri},
+  hyper::{Method, Request, Uri, body::Bytes},
   hyper_util::{
-    client::legacy::{connect::HttpConnector, Client},
+    client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
   },
-  serde_json::{json, Value},
+  serde_json::{Value, json},
 };
 
 pub(crate) struct Fetcher {
@@ -42,7 +42,7 @@ impl Fetcher {
 
     let (user, password) = settings.bitcoin_credentials()?.get_user_pass()?;
     let auth = format!("{}:{}", user.unwrap(), password.unwrap());
-    let auth = format!("Basic {}", &base64_encode(auth.as_bytes()));
+    let auth = format!("Basic {}", base64_encode(auth.as_bytes()));
     Ok(Fetcher { client, url, auth })
   }
 
@@ -78,7 +78,7 @@ impl Fetcher {
             ));
           }
 
-          log::info!("failed to fetch raw transactions, retrying: {}", error);
+          log::info!("failed to fetch raw transactions, retrying: {error}");
 
           tokio::time::sleep(Duration::from_millis(100 * u64::pow(2, retries))).await;
           retries += 1;
@@ -98,7 +98,7 @@ impl Fetcher {
     }
 
     // Results from batched JSON-RPC requests can come back in any order, so we must sort them by id
-    results.sort_by(|a, b| a.id.cmp(&b.id));
+    results.sort_by_key(|result| result.id);
 
     let txs = results
       .into_iter()
@@ -139,7 +139,7 @@ impl Fetcher {
           "failed to parse JSON-RPC response: {e}. response: {response}",
           e = e,
           response = String::from_utf8_lossy(&buf)
-        ))
+        ));
       }
     };
 

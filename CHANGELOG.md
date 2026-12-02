@@ -1,6 +1,169 @@
 Changelog
 =========
 
+[0.29.1](https://github.com/ordinals/ord/releases/tag/0.29.1) - 2026-10-19
+--------------------------------------------------------------------------
+
+### Fixed
+- Index transactions with pay-to-anchor outputs correctly ([#4575](https://github.com/ordinals/ord/pull/4575) by [casey](https://github.com/casey))
+- Respect HTTP port set in settings ([#4572](https://github.com/ordinals/ord/pull/4572) by [casey](https://github.com/casey))
+
+### Added
+- Add configurable JSON API batch limit ([#4571](https://github.com/ordinals/ord/pull/4571) by [casey](https://github.com/casey))
+- Add `/r/block/<QUERY>` that returns block hex ([#4563](https://github.com/ordinals/ord/pull/4563) by [casey](https://github.com/casey))
+
+### Misc
+- Don't create bitcoind's `settings.json` on startup ([#4568](https://github.com/ordinals/ord/pull/4568) by [casey](https://github.com/casey))
+- Update test server when running wallet commands ([#4567](https://github.com/ordinals/ord/pull/4567) by [casey](https://github.com/casey))
+- Disable empty test targets ([#4566](https://github.com/ordinals/ord/pull/4566) by [casey](https://github.com/casey))
+- Reject service worker script requests ([#4565](https://github.com/ordinals/ord/pull/4565) by [casey](https://github.com/casey))
+- Handle decimal excessive precision errors ([#4560](https://github.com/ordinals/ord/pull/4560) by [casey](https://github.com/casey))
+- Warn when exporting addresses without address index ([#4558](https://github.com/ordinals/ord/pull/4558) by [Bortlesboat](https://github.com/Bortlesboat))
+- Use checked addition in `Decimal::from_str()` ([#4557](https://github.com/ordinals/ord/pull/4557) by [casey](https://github.com/casey))
+- Update ordinals crate to 0.17.0 ([#4556](https://github.com/ordinals/ord/pull/4556) by [casey](https://github.com/casey))
+
+[0.29.0](https://github.com/ordinals/ord/releases/tag/0.29.0) - 2026-08-05
+--------------------------------------------------------------------------
+
+### Changed
+- Revert "Select active pointer seeded by blockhash and txid ([#4541](https://github.com/ordinals/ord/pull/4541) by [casey](https://github.com/casey))" ([#4554](https://github.com/ordinals/ord/pull/4554) by [casey](https://github.com/casey))
+
+### Misc
+- Forbid offers from specifying input sighashes ([#4553](https://github.com/ordinals/ord/pull/4553) by [casey](https://github.com/casey))
+
+[0.28.0](https://github.com/ordinals/ord/releases/tag/0.28.0) - 2026-08-02
+--------------------------------------------------------------------------
+
+### Added
+- Select active pointer seeded by blockhash and txid ([#4541](https://github.com/ordinals/ord/pull/4541) by [casey](https://github.com/casey))
+- Add sat luck ([#4540](https://github.com/ordinals/ord/pull/4540) by [casey](https://github.com/casey))
+- Use inscription image as `og:image` for `/inscription` ([#4515](https://github.com/ordinals/ord/pull/4515) by [casey](https://github.com/casey))
+- Add /gallery API endpoint ([#4508](https://github.com/ordinals/ord/pull/4508) by [twosatsmaxi](https://github.com/twosatsmaxi))
+
+### Misc
+- Add sat luck odds tooltip ([#4542](https://github.com/ordinals/ord/pull/4542) by [casey](https://github.com/casey))
+- Fix clippy lints ([#4539](https://github.com/ordinals/ord/pull/4539) by [casey](https://github.com/casey))
+- Don't underline ordinals in nav bar ([#4509](https://github.com/ordinals/ord/pull/4509) by [casey](https://github.com/casey))
+- Update inscription field docs ([#4506](https://github.com/ordinals/ord/pull/4506) by [casey](https://github.com/casey))
+
+[0.27.1](https://github.com/ordinals/ord/releases/tag/0.27.1) - 2026-03-10
+--------------------------------------------------------------------------
+
+### Added
+- Highlight active nav icon ([#4503](https://github.com/ordinals/ord/pull/4503) by [casey](https://github.com/casey))
+
+### Misc
+- Filter invalid parents ([#4502](https://github.com/ordinals/ord/pull/4502) by [casey](https://github.com/casey))
+
+[0.27.0](https://github.com/ordinals/ord/releases/tag/0.27.0) - 2026-03-10
+--------------------------------------------------------------------------
+
+### Added
+- Add `/missing` to bulk check inscription existance ([#4493](https://github.com/ordinals/ord/pull/4493) by [casey](https://github.com/casey))
+
+### Changed
+- Optionally pack gallery TXIDs to increase compressibility ([#4490](https://github.com/ordinals/ord/pull/4490) by [casey](https://github.com/casey))
+
+### Misc
+- Reduce test thread contention ([#4495](https://github.com/ordinals/ord/pull/4495) by [casey](https://github.com/casey))
+- Don't show hidden inscriptions on /collections or /galleries ([#4488](https://github.com/ordinals/ord/pull/4488) by [casey](https://github.com/casey))
+- Allow missing current index when swapping ([#4487](https://github.com/ordinals/ord/pull/4487) by [casey](https://github.com/casey))
+
+[0.26.0](https://github.com/ordinals/ord/releases/tag/0.26.0) - 2026-02-26
+--------------------------------------------------------------------------
+
+### Changed
+- Increase properties compression ratio to 30:1 ([#4483](https://github.com/ordinals/ord/pull/4483) by [casey](https://github.com/casey))
+- Reverse /collections page order ([#4475](https://github.com/ordinals/ord/pull/4475) by [casey](https://github.com/casey))
+
+### Misc
+- Add from item to gallery ([#4476](https://github.com/ordinals/ord/pull/4476) by [casey](https://github.com/casey))
+- Cache RPC client in TestServer ([#4474](https://github.com/ordinals/ord/pull/4474) by [casey](https://github.com/casey))
+- Remove redundant mockcore health-check polling ([#4473](https://github.com/ordinals/ord/pull/4473) by [casey](https://github.com/casey))
+- Use shallow clones in release recipes ([#4472](https://github.com/ordinals/ord/pull/4472) by [casey](https://github.com/casey))
+- Fix bin/package even more ([#4471](https://github.com/ordinals/ord/pull/4471) by [casey](https://github.com/casey))
+- Fix bin/package ([#4470](https://github.com/ordinals/ord/pull/4470) by [casey](https://github.com/casey))
+
+[0.25.0](https://github.com/ordinals/ord/releases/tag/0.25.0) - 2026-02-09
+--------------------------------------------------------------------------
+
+### Added
+- Paginate gallery items ([#4467](https://github.com/ordinals/ord/pull/4467) by [lifofifoX](https://github.com/lifofifoX))
+- Enforce a maximum compression ratio for properties of 10:1 ([#4463](https://github.com/ordinals/ord/pull/4463) by [casey](https://github.com/casey))
+- Add property compression ([#4462](https://github.com/ordinals/ord/pull/4462) by [casey](https://github.com/casey))
+- Add /galleries page ([#4405](https://github.com/ordinals/ord/pull/4405) by [SatoshiRoppongi](https://github.com/SatoshiRoppongi))
+
+### Fixed
+- Set internal=false on recovery key descriptors ([#4451](https://github.com/ordinals/ord/pull/4451) by [8144225309](https://github.com/8144225309))
+
+### Misc
+- Avoid port allocation race in unit tests ([#4465](https://github.com/ordinals/ord/pull/4465) by [casey](https://github.com/casey))
+- Avoid `set-output` in CI ([#4466](https://github.com/ordinals/ord/pull/4466) by [casey](https://github.com/casey))
+- Simplify minicbor property decoding ([#4459](https://github.com/ordinals/ord/pull/4459) by [casey](https://github.com/casey))
+- Remove dependency on executable-path ([#4456](https://github.com/ordinals/ord/pull/4456) by [casey](https://github.com/casey))
+- Display title under inscription number ([#4449](https://github.com/ordinals/ord/pull/4449) by [lifofifoX](https://github.com/lifofifoX))
+- Update to boilerplate 1.1.0 ([#4448](https://github.com/ordinals/ord/pull/4448) by [casey](https://github.com/casey))
+
+[0.24.2](https://github.com/ordinals/ord/releases/tag/0.24.1) - 2025-11-13
+--------------------------------------------------------------------------
+
+### Fixed
+- Fix trait template description list ([#4440](https://github.com/ordinals/ord/pull/4440) by [casey](https://github.com/casey))
+
+### Misc
+- Return empty page if block inscription page request is out of range ([#4439](https://github.com/ordinals/ord/pull/4439) by [casey](https://github.com/casey))
+- Log index creation ([#4438](https://github.com/ordinals/ord/pull/4438) by [casey](https://github.com/casey))
+
+[0.24.1](https://github.com/ordinals/ord/releases/tag/0.24.1) - 2025-11-13
+--------------------------------------------------------------------------
+
+### Fixed
+- Bump schema version ([#4436](https://github.com/ordinals/ord/pull/4436) by [casey](https://github.com/casey))
+
+[0.24.0](https://github.com/ordinals/ord/releases/tag/0.23.3) - 2025-11-12
+--------------------------------------------------------------------------
+
+### Fixed
+- Fix redirects for outpoints and TXIDs consisting only of decimal digits ([#4421](https://github.com/ordinals/ord/pull/4421) by [gmart7t2](https://github.com/gmart7t2))
+- Don't cache negative sat index responses ([#4418](https://github.com/ordinals/ord/pull/4418) by [casey](https://github.com/casey))
+
+### Added
+- Add traits ([#4433](https://github.com/ordinals/ord/pull/4433) by [casey](https://github.com/casey))
+- Return properties from inscription JSON API ([#4425](https://github.com/ordinals/ord/pull/4425) by [casey](https://github.com/casey))
+- Add attributes to inscriptions and gallery items ([#4424](https://github.com/ordinals/ord/pull/4424) by [casey](https://github.com/casey))
+
+### Misc
+- Replace `lazy_static` with `LazyLock` ([#4429](https://github.com/ordinals/ord/pull/4429) by [terror](https://github.com/terror))
+- Fix rune specification ([#4430](https://github.com/ordinals/ord/pull/4430) by [gmart7t2](https://github.com/gmart7t2))
+- Add properties and metaprotocol to API docs ([#4426](https://github.com/ordinals/ord/pull/4426) by [casey](https://github.com/casey))
+- Use single properties struct ([#4423](https://github.com/ordinals/ord/pull/4423) by [casey](https://github.com/casey))
+- Fix typo in src/fund_raw_transaction.rs ([#4420](https://github.com/ordinals/ord/pull/4420) by [stemlaud](https://github.com/stemlaud))
+- Add complete Japanese translation ([#4406](https://github.com/ordinals/ord/pull/4406) by [SatoshiRoppongi](https://github.com/SatoshiRoppongi))
+- Update install script to use Bitcoin Core 30 ([#4417](https://github.com/ordinals/ord/pull/4417) by [casey](https://github.com/casey))
+- Upgrade checkout to v5 ([#4392](https://github.com/ordinals/ord/pull/4392) by [rejected-l](https://github.com/rejected-l))
+- Update to Rust 2024 ([#4412](https://github.com/ordinals/ord/pull/4412) by [casey](https://github.com/casey))
+
+[0.23.3](https://github.com/ordinals/ord/releases/tag/0.23.3) - 2025-09-19
+--------------------------------------------------------------------------
+
+### Added
+- Support ordinals.com satscards ([#4410](https://github.com/ordinals/ord/pull/4410) by [casey](https://github.com/casey))
+- Allow submitting offers created with wallet ([#4409](https://github.com/ordinals/ord/pull/4409) by [casey](https://github.com/casey))
+- Add PSBT offer submission ([#4408](https://github.com/ordinals/ord/pull/4408) by [casey](https://github.com/casey))
+- Add wallet sweep command ([#4394](https://github.com/ordinals/ord/pull/4394) by [raphjaph](https://github.com/raphjaph))
+
+### Changed
+- Enable json response on `/children` routes ([#4281](https://github.com/ordinals/ord/pull/4281) by [felipelincoln](https://github.com/felipelincoln))
+
+### Misc
+- Fix new Rust lints ([#4396](https://github.com/ordinals/ord/pull/4396) by [casey](https://github.com/casey))
+- Update deps and fmt ([#4385](https://github.com/ordinals/ord/pull/4385) by [raphjaph](https://github.com/raphjaph))
+- Update api.md ([#4381](https://github.com/ordinals/ord/pull/4381) by [Galoretka](https://github.com/Galoretka))
+- Allow inscribing with backup and Core v29 ([#4371](https://github.com/ordinals/ord/pull/4371) by [gmart7t2](https://github.com/gmart7t2))
+- Update minimum Rust version to 1.85.0 ([#4356](https://github.com/ordinals/ord/pull/4356) by [blieb](https://github.com/blieb))
+- Fix clippy lints ([#4373](https://github.com/ordinals/ord/pull/4373) by [raphjaph](https://github.com/raphjaph))
+- Use `unversioned_leaf_script_from_witness()` ([#4355](https://github.com/ordinals/ord/pull/4355) by [casey](https://github.com/casey))
+
 [0.23.2](https://github.com/ordinals/ord/releases/tag/0.23.2) - 2025-05-20
 --------------------------------------------------------------------------
 

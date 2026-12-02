@@ -77,7 +77,14 @@ impl WalletConstructor {
         }
       }
 
-      if client.get_wallet_info()?.private_keys_enabled {
+      #[derive(Deserialize)]
+      pub struct WalletInfo {
+        pub private_keys_enabled: bool,
+      }
+
+      let wallet_info = client.call::<WalletInfo>("getwalletinfo", &[])?;
+
+      if wallet_info.private_keys_enabled {
         Wallet::check_descriptors(
           &self.name,
           client
@@ -116,8 +123,8 @@ impl WalletConstructor {
     let output_info = self.get_output_info(utxos.clone().into_keys().collect())?;
 
     let inscriptions = output_info
-      .iter()
-      .flat_map(|(_output, info)| info.inscriptions.clone().unwrap_or_default())
+      .values()
+      .flat_map(|info| info.inscriptions.clone().unwrap_or_default())
       .collect::<Vec<InscriptionId>>();
 
     let (inscriptions, inscription_info) = self.get_inscriptions(&inscriptions)?;

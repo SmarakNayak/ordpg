@@ -3,23 +3,23 @@
 use {
   self::{command_builder::CommandBuilder, expected::Expected, test_server::TestServer},
   bitcoin::{
+    Amount, Network, OutPoint, Psbt, ScriptBuf, Sequence, TapSighashType, Transaction, TxIn, TxOut,
+    Txid, Witness,
     address::{Address, NetworkUnchecked},
     blockdata::locktime::absolute::LockTime,
     opcodes, script,
     transaction::Version,
-    Amount, Network, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness,
   },
   chrono::{DateTime, Utc},
-  executable_path::executable_path,
   mockcore::TransactionTemplate,
   ord::{
-    api, base64_decode, base64_encode, chain::Chain, decimal::Decimal, outgoing::Outgoing,
-    subcommand::runes::RuneInfo, templates::InscriptionHtml, wallet::batch,
-    wallet::ListDescriptorsResult, Inscription, InscriptionId, RuneEntry,
+    Inscription, InscriptionId, RuneEntry, api, base64_decode, base64_encode, chain::Chain,
+    decimal::Decimal, outgoing::Outgoing, subcommand::runes::RuneInfo, templates::InscriptionHtml,
+    wallet::ListDescriptorsResult, wallet::batch,
   },
   ordinals::{
-    Artifact, Charm, Edict, Pile, Rarity, Rune, RuneId, Runestone, Sat, SatPoint, SpacedRune,
-    COIN_VALUE,
+    Artifact, COIN_VALUE, Charm, Edict, Pile, Rarity, Rune, RuneId, Runestone, Sat, SatPoint,
+    SpacedRune,
   },
   pretty_assertions::assert_eq as pretty_assert_eq,
   regex::Regex,
@@ -27,7 +27,7 @@ use {
   serde::de::DeserializeOwned,
   std::sync::Arc,
   std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs,
     io::{BufRead, BufReader, Write},
@@ -86,6 +86,7 @@ type Inscriptions = Vec<ord::subcommand::wallet::inscriptions::Output>;
 type Send = ord::subcommand::wallet::send::Output;
 type Split = ord::subcommand::wallet::split::Output;
 type Supply = ord::subcommand::supply::Output;
+type Sweep = ord::subcommand::wallet::sweep::Output;
 
 fn create_wallet(core: &mockcore::Handle, ord: &TestServer) {
   CommandBuilder::new(format!("--chain {} wallet create", core.network()))
@@ -120,7 +121,7 @@ fn inscribe_with_options(
   );
 
   if let Some(postage_value) = postage {
-    command_str.push_str(&format!(" --postage {}sat", postage_value));
+    command_str.push_str(&format!(" --postage {postage_value}sat"));
   }
 
   let output = CommandBuilder::new(command_str)
@@ -348,6 +349,8 @@ fn batch(core: &mockcore::Handle, ord: &TestServer, batchfile: batch::File) -> E
 
   let RuneId { block, tx } = id;
 
+  let turbo_class = if turbo { " class=turbo" } else { "" };
+
   ord.assert_response_regex(
     format!("/rune/{rune}"),
     format!(
@@ -372,7 +375,7 @@ fn batch(core: &mockcore::Handle, ord: &TestServer, batchfile: batch::File) -> E
   <dt>symbol</dt>
   <dd>{symbol}</dd>
   <dt>turbo</dt>
-  <dd>{turbo}</dd>
+  <dd{turbo_class}>{turbo}</dd>
   <dt>etching</dt>
   <dd><a class=collapse href=/tx/{reveal}>{reveal}</a></dd>
   <dt>parent</dt>

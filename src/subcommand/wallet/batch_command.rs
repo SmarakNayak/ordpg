@@ -18,13 +18,24 @@ impl Batch {
 
     let batchfile = batch::File::load(&self.batch)?;
 
+    let mut ids = BTreeSet::new();
+
     for inscription in &batchfile.inscriptions {
-      for inscription_id in &inscription.gallery {
-        ensure! {
-          wallet.inscription_exists(*inscription_id)?,
-          "gallery item does not exist: {inscription_id}",
-        }
+      if let Some(delegate) = inscription.delegate {
+        ids.insert(delegate);
       }
+
+      for item in &inscription.gallery {
+        ids.insert(item.id);
+      }
+    }
+
+    let missing = wallet.missing_inscriptions(&ids.into_iter().collect::<Vec<InscriptionId>>())?;
+
+    ensure! {
+      missing.is_empty(),
+      "inscriptions referenced in batchfile do not exist: {}",
+      missing.into_iter().map(|id| id.to_string()).collect::<Vec<String>>().join(", "),
     }
 
     let parent_info = wallet.get_parent_info(&batchfile.parents)?;
@@ -166,9 +177,9 @@ impl Batch {
 
       if let Some(start) = terms.height.and_then(|range| range.start) {
         ensure!(
-            start > u64::from(reveal_height),
-            "`terms.height.start` must be greater than the reveal transaction block height of {reveal_height}"
-          );
+          start > u64::from(reveal_height),
+          "`terms.height.start` must be greater than the reveal transaction block height of {reveal_height}"
+        );
       }
 
       ensure!(terms.cap > 0, "`terms.cap` must be greater than zero");
@@ -271,9 +282,11 @@ inscriptions:
     )
     .unwrap();
 
-    assert!(batch::File::load(&batch_path)
-      .unwrap_err()
-      .to_string()
-      .contains("unknown field `unknown`"));
+    assert!(
+      batch::File::load(&batch_path)
+        .unwrap_err()
+        .to_string()
+        .contains("unknown field `unknown`")
+    );
   }
 }

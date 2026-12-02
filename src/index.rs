@@ -18,20 +18,18 @@ use {
   },
   bitcoin::block::Header,
   bitcoincore_rpc::{
-    json::{
-      GetBlockHeaderResult, GetBlockStatsResult, GetRawTransactionResult,
-      GetRawTransactionResultVout, GetRawTransactionResultVoutScriptPubKey, GetTxOutResult,
-      GetBlockStatsResultPartial, BlockStatsFields
-    },
     Client,
+    json::{
+      BlockStatsFields, GetBlockHeaderResult, GetBlockStatsResult, GetBlockStatsResultPartial,
+    },
   },
   chrono::SubsecRound,
   indicatif::{ProgressBar, ProgressStyle},
   log::log_enabled,
   redb::{
     Database, DatabaseError, MultimapTable, MultimapTableDefinition, MultimapTableHandle,
-    ReadOnlyTable, ReadableMultimapTable, ReadableTable, ReadableTableMetadata, RepairSession,
-    StorageError, Table, TableDefinition, TableHandle, TableStats, WriteTransaction,
+    ReadOnlyTable, ReadableDatabase, ReadableMultimapTable, ReadableTable, ReadableTableMetadata,
+    RepairSession, StorageError, Table, TableDefinition, TableHandle, TableStats, WriteTransaction,
   },
   std::{
     collections::HashMap,
@@ -54,18 +52,22 @@ mod utxo_entry;
 #[cfg(test)]
 pub(crate) mod testing;
 
-const SCHEMA_VERSION: u64 = 30;
+const SCHEMA_VERSION: u64 = 34;
 
+define_multimap_table! { LATEST_CHILD_SEQUENCE_NUMBER_TO_COLLECTION_SEQUENCE_NUMBER, u32, u32 }
 define_multimap_table! { SAT_TO_SEQUENCE_NUMBER, u64, u32 }
-define_multimap_table! { SEQUENCE_NUMBER_TO_CHILDREN, u32, u32 }
 define_multimap_table! { SCRIPT_PUBKEY_TO_OUTPOINT, &[u8], OutPointValue }
 define_multimap_table! { HEIGHT_TO_TRANSFERS, u32, &[u8; 96] }
+define_multimap_table! { SEQUENCE_NUMBER_TO_CHILDREN, u32, u32 }
+define_table! { COLLECTION_SEQUENCE_NUMBER_TO_LATEST_CHILD_SEQUENCE_NUMBER, u32, u32 }
+define_table! { GALLERY_SEQUENCE_NUMBERS, u32, () }
 define_table! { HEIGHT_TO_BLOCK_HEADER, u32, &HeaderValue }
 define_table! { HEIGHT_TO_LAST_SEQUENCE_NUMBER, u32, u32 }
 define_table! { HEIGHT_TO_BLOCK_SIZE, u32, u32 }
 define_table! { HOME_INSCRIPTIONS, u32, InscriptionIdValue }
 define_table! { INSCRIPTION_ID_TO_SEQUENCE_NUMBER, InscriptionIdValue, u32 }
 define_table! { INSCRIPTION_NUMBER_TO_SEQUENCE_NUMBER, i32, u32 }
+define_table! { NUMBER_TO_OFFER, u64, &[u8] }
 define_table! { OUTPOINT_TO_RUNE_BALANCES, &OutPointValue, &[u8] }
 define_table! { OUTPOINT_TO_UTXO_ENTRY, &OutPointValue, &UtxoEntry }
 define_table! { RUNE_ID_TO_RUNE_ENTRY, RuneIdValue, RuneEntryValue }
@@ -237,7 +239,7 @@ impl Index {
 
     let index_cache_size = settings.index_cache_size();
 
-    log::info!("Setting index cache size to {} bytes", index_cache_size);
+    log::info!("Setting index cache size to {index_cache_size} bytes");
 
     let durability = if cfg!(test) {
       redb::Durability::None
@@ -284,44 +286,53 @@ impl Index {
             .unwrap_or(0);
 
           match schema_version.cmp(&SCHEMA_VERSION) {
-            cmp::Ordering::Less =>
-              bail!(
-                "index at `{}` appears to have been built with an older, incompatible version of ord, consider deleting and rebuilding the index: index schema {schema_version}, ord schema {SCHEMA_VERSION}",
-                path.display()
-              ),
-            cmp::Ordering::Greater =>
-              bail!(
-                "index at `{}` appears to have been built with a newer, incompatible version of ord, consider updating ord: index schema {schema_version}, ord schema {SCHEMA_VERSION}",
-                path.display()
-              ),
-            cmp::Ordering::Equal => {
-            }
+            cmp::Ordering::Less => bail!(
+              "index at `{}` appears to have been built with an older, incompatible version of ord, consider deleting and rebuilding the index: index schema {schema_version}, ord schema {SCHEMA_VERSION}",
+              path.display()
+            ),
+            cmp::Ordering::Greater => bail!(
+              "index at `{}` appears to have been built with a newer, incompatible version of ord, consider updating ord: index schema {schema_version}, ord schema {SCHEMA_VERSION}",
+              path.display()
+            ),
+            cmp::Ordering::Equal => {}
           }
         }
+
+        let tx = database.begin_write()?;
+
+        tx.open_table(NUMBER_TO_OFFER)?;
+
+        tx.commit()?;
 
         database
       }
       Err(DatabaseError::Storage(StorageError::Io(error)))
         if error.kind() == io::ErrorKind::NotFound =>
       {
+        log::info!("Creating new index");
+
         let database = Database::builder()
           .set_cache_size(index_cache_size)
           .create(&path)?;
 
         let mut tx = database.begin_write()?;
 
-        tx.set_durability(durability);
+        tx.set_durability(durability)?;
         tx.set_quick_repair(true);
 
+        tx.open_multimap_table(LATEST_CHILD_SEQUENCE_NUMBER_TO_COLLECTION_SEQUENCE_NUMBER)?;
         tx.open_multimap_table(SAT_TO_SEQUENCE_NUMBER)?;
         tx.open_multimap_table(SCRIPT_PUBKEY_TO_OUTPOINT)?;
         tx.open_multimap_table(SEQUENCE_NUMBER_TO_CHILDREN)?;
         tx.open_multimap_table(HEIGHT_TO_TRANSFERS)?;
+        tx.open_table(COLLECTION_SEQUENCE_NUMBER_TO_LATEST_CHILD_SEQUENCE_NUMBER)?;
+        tx.open_table(GALLERY_SEQUENCE_NUMBERS)?;
         tx.open_table(HEIGHT_TO_BLOCK_HEADER)?;
         tx.open_table(HEIGHT_TO_LAST_SEQUENCE_NUMBER)?;
         tx.open_table(HOME_INSCRIPTIONS)?;
         tx.open_table(INSCRIPTION_ID_TO_SEQUENCE_NUMBER)?;
         tx.open_table(INSCRIPTION_NUMBER_TO_SEQUENCE_NUMBER)?;
+        tx.open_table(NUMBER_TO_OFFER)?;
         tx.open_table(OUTPOINT_TO_RUNE_BALANCES)?;
         tx.open_table(OUTPOINT_TO_UTXO_ENTRY)?;
         tx.open_table(RUNE_ID_TO_RUNE_ENTRY)?;
@@ -699,6 +710,13 @@ impl Index {
   }
 
   pub fn export(&self, filename: &String, include_addresses: bool) -> Result {
+    if include_addresses && !self.index_addresses {
+      eprintln!(
+        "warning: exporting addresses without `--index-addresses` fetches every transaction over \
+         RPC, which is very slow",
+      );
+    }
+
     let mut writer = BufWriter::new(File::create(filename)?);
     let rtx = self.database.begin_read()?;
 
@@ -710,7 +728,7 @@ impl Index {
       .map(|(height, _header)| height.value() + 1)
       .unwrap_or(0);
 
-    writeln!(writer, "# export at block height {}", blocks_indexed)?;
+    writeln!(writer, "# export at block height {blocks_indexed}")?;
 
     log::info!("exporting database tables to {filename}");
 
@@ -769,7 +787,7 @@ impl Index {
             .map(|address| address.to_string())
             .unwrap_or_else(|e| e.to_string())
         };
-        write!(writer, "\t{}", address)?;
+        write!(writer, "\t{address}")?;
       }
       writeln!(writer)?;
 
@@ -787,7 +805,7 @@ impl Index {
 
   fn begin_write(&self) -> Result<WriteTransaction> {
     let mut tx = self.database.begin_write()?;
-    tx.set_durability(self.durability);
+    tx.set_durability(self.durability)?;
     tx.set_quick_repair(true);
     Ok(tx)
   }
@@ -839,6 +857,40 @@ impl Index {
       .unwrap_or_default()
   }
 
+  pub(crate) fn get_offers(&self) -> Result<Vec<Vec<u8>>> {
+    let tx = self.database.begin_read()?;
+
+    let number_to_offer = tx.open_table(NUMBER_TO_OFFER)?;
+
+    Ok(
+      number_to_offer
+        .iter()?
+        .map(|result| result.map(|(_key, value)| value.value().to_vec()))
+        .collect::<Result<Vec<Vec<u8>>, StorageError>>()?,
+    )
+  }
+
+  pub(crate) fn insert_offer(&self, offer: Psbt) -> Result {
+    let tx = self.database.begin_write()?;
+
+    {
+      let mut number_to_offer = tx.open_table(NUMBER_TO_OFFER)?;
+
+      let number = number_to_offer
+        .last()?
+        .map(|(key, _value)| key.value() + 1)
+        .unwrap_or_default();
+
+      let offer = offer.serialize();
+
+      number_to_offer.insert(number, offer.as_slice())?;
+    }
+
+    tx.commit()?;
+
+    Ok(())
+  }
+
   #[cfg(test)]
   pub(crate) fn inscription_number(&self, inscription_id: InscriptionId) -> i32 {
     self
@@ -881,19 +933,20 @@ impl Index {
     Ok(blocks)
   }
 
-  pub fn rare_sat_satpoints(&self) -> Result<Vec<(Sat, SatPoint)>> {
-    let rtx = self.database.begin_read()?;
+  pub fn rare_sat_satpoints(&self) -> Result<(Option<BlockHash>, Vec<(Sat, SatPoint)>)> {
+    let rtx = self.begin_read()?;
 
-    let sat_to_satpoint = rtx.open_table(SAT_TO_SATPOINT)?;
+    let sat_to_satpoint = rtx.0.open_table(SAT_TO_SATPOINT)?;
 
     let mut result = Vec::with_capacity(sat_to_satpoint.len()?.try_into().unwrap());
-
     for range in sat_to_satpoint.range(0..)? {
       let (sat, satpoint) = range?;
       result.push((Sat(sat.value()), Entry::load(*satpoint.value())));
     }
 
-    Ok(result)
+    let block_hash = rtx.block_hash(None)?;
+
+    Ok((block_hash, result))
   }
 
   pub fn rare_sat_satpoint(&self, sat: Sat) -> Result<Option<SatPoint>> {
@@ -1157,6 +1210,20 @@ impl Index {
     self.client.get_block_header(&hash).into_option()
   }
 
+  pub fn block_header_at_height(&self, height: Height) -> Result<Option<Header>> {
+    let height = height.n();
+
+    let rtx = self.database.begin_read()?;
+
+    let height_to_block_header = rtx.open_table(HEIGHT_TO_BLOCK_HEADER)?;
+
+    let Some(guard) = height_to_block_header.get(height)? else {
+      return Ok(None);
+    };
+
+    Ok(Some(Header::load(*guard.value())))
+  }
+
   pub fn block_header_info(&self, hash: BlockHash) -> Result<Option<GetBlockHeaderResult>> {
     self.client.get_block_header_info(&hash).into_option()
   }
@@ -1227,6 +1294,10 @@ impl Index {
     }
   }
 
+  pub fn get_block_hex(&self, hash: BlockHash) -> Result<Option<String>> {
+    self.client.get_block_hex(&hash).into_option()
+  }
+
   pub fn get_collections_paginated(
     &self,
     page_size: usize,
@@ -1237,21 +1308,39 @@ impl Index {
     let sequence_number_to_inscription_entry =
       rtx.open_table(SEQUENCE_NUMBER_TO_INSCRIPTION_ENTRY)?;
 
-    let mut collections = rtx
-      .open_multimap_table(SEQUENCE_NUMBER_TO_CHILDREN)?
+    let mut collections = Vec::new();
+    let mut skipped = 0;
+    let skip = page_index.saturating_mul(page_size);
+    let take = page_size.saturating_add(1);
+
+    for entry in rtx
+      .open_multimap_table(LATEST_CHILD_SEQUENCE_NUMBER_TO_COLLECTION_SEQUENCE_NUMBER)?
       .iter()?
-      .skip(page_index.saturating_mul(page_size))
-      .take(page_size.saturating_add(1))
-      .map(|result| {
-        result
-          .and_then(|(parent, _children)| {
-            sequence_number_to_inscription_entry
-              .get(parent.value())
-              .map(|entry| InscriptionEntry::load(entry.unwrap().value()).id)
-          })
-          .map_err(|err| err.into())
-      })
-      .collect::<Result<Vec<InscriptionId>>>()?;
+      .rev()
+    {
+      let (_latest_child, parents) = entry?;
+
+      for parent in parents {
+        let parent = parent?.value();
+
+        if skipped < skip {
+          skipped += 1;
+          continue;
+        }
+
+        let entry = sequence_number_to_inscription_entry.get(parent)?.unwrap();
+
+        collections.push(InscriptionEntry::load(entry.value()).id);
+
+        if collections.len() == take {
+          break;
+        }
+      }
+
+      if collections.len() == take {
+        break;
+      }
+    }
 
     let more = collections.len() > page_size;
 
@@ -1260,6 +1349,38 @@ impl Index {
     }
 
     Ok((collections, more))
+  }
+
+  pub fn get_galleries_paginated(
+    &self,
+    page_size: usize,
+    page_index: usize,
+  ) -> Result<(Vec<InscriptionId>, bool)> {
+    let rtx = self.database.begin_read()?;
+
+    let sequence_number_to_inscription_entry =
+      rtx.open_table(SEQUENCE_NUMBER_TO_INSCRIPTION_ENTRY)?;
+
+    let mut galleries = rtx
+      .open_table(GALLERY_SEQUENCE_NUMBERS)?
+      .iter()?
+      .rev()
+      .skip(page_index.saturating_mul(page_size))
+      .take(page_size.saturating_add(1))
+      .map(|result| {
+        let (gallery, _) = result?;
+        let entry = sequence_number_to_inscription_entry.get(gallery.value())?;
+        Ok(InscriptionEntry::load(entry.unwrap().value()).id)
+      })
+      .collect::<Result<Vec<InscriptionId>>>()?;
+
+    let more = galleries.len() > page_size;
+
+    if more {
+      galleries.pop();
+    }
+
+    Ok((galleries, more))
   }
 
   #[cfg(test)]
@@ -1595,6 +1716,24 @@ impl Index {
     )
   }
 
+  pub fn missing_inscriptions(
+    &self,
+    inscription_ids: &[InscriptionId],
+  ) -> Result<Vec<InscriptionId>> {
+    let rtx = self.database.begin_read()?;
+    let table = rtx.open_table(INSCRIPTION_ID_TO_SEQUENCE_NUMBER)?;
+
+    let mut missing = Vec::new();
+
+    for &inscription_id in inscription_ids {
+      if table.get(&inscription_id.store())?.is_none() {
+        missing.push(inscription_id);
+      }
+    }
+
+    Ok(missing)
+  }
+
   pub fn get_inscriptions_on_output_with_satpoints(
     &self,
     outpoint: OutPoint,
@@ -1651,85 +1790,44 @@ impl Index {
     Ok(Some(result))
   }
 
-  pub fn get_unspent_or_unconfirmed_output(
-    &self,
-    txid: &Txid,
-    vout: u32,
-  ) -> Result<Option<GetTxOutResult>> {
-    if txid == &self.genesis_block_coinbase_txid {
-      let Some(output) = &self
+  fn get_unspent_or_unconfirmed_output(&self, outpoint: OutPoint) -> Result<Option<(TxOut, u32)>> {
+    if outpoint.txid == self.genesis_block_coinbase_txid {
+      let Some(output) = self
         .genesis_block_coinbase_transaction
         .output
-        .get(vout.into_usize())
+        .get(outpoint.vout.into_usize())
       else {
         return Ok(None);
       };
 
-      return Ok(Some(GetTxOutResult {
-        bestblock: self.block_hash(None)?.unwrap(),
-        coinbase: true,
-        confirmations: self.block_count()?,
-        script_pub_key: GetRawTransactionResultVoutScriptPubKey {
-          address: None,
-          addresses: Vec::new(),
-          asm: output.script_pubkey.to_asm_string(),
-          hex: output.script_pubkey.to_bytes(),
-          req_sigs: Some(1),
-          type_: Some(bitcoincore_rpc::json::ScriptPubkeyType::Pubkey),
-        },
-        value: output.value,
-      }));
+      return Ok(Some((output.clone(), self.block_count()?)));
     }
 
-    Ok(self.client.get_tx_out(txid, vout, Some(true))?)
+    Ok(self.client.get_tx_out_ext(outpoint)?.map(|info| {
+      (
+        TxOut {
+          value: info.value,
+          script_pubkey: info.script_pub_key.hex,
+        },
+        info.confirmations,
+      )
+    }))
   }
 
-  pub fn get_transaction_info(&self, txid: &Txid) -> Result<Option<GetRawTransactionResult>> {
-    if txid == &self.genesis_block_coinbase_txid {
-      let tx = &self.genesis_block_coinbase_transaction;
-
-      let block = bitcoin::blockdata::constants::genesis_block(self.settings.chain().network());
-      let time = block.header.time.into_usize();
-
-      return Ok(Some(GetRawTransactionResult {
-        in_active_chain: Some(true),
-        hex: consensus::encode::serialize(tx),
-        txid: tx.compute_txid(),
-        hash: tx.compute_wtxid(),
-        size: tx.total_size(),
-        vsize: tx.vsize(),
-        #[allow(clippy::cast_sign_loss)]
-        version: tx.version.0 as u32,
-        locktime: 0,
-        vin: Vec::new(),
-        vout: tx
-          .output
-          .iter()
-          .enumerate()
-          .map(|(n, output)| GetRawTransactionResultVout {
-            n: n.try_into().unwrap(),
-            value: output.value,
-            script_pub_key: GetRawTransactionResultVoutScriptPubKey {
-              asm: output.script_pubkey.to_asm_string(),
-              hex: output.script_pubkey.clone().into(),
-              req_sigs: None,
-              type_: None,
-              addresses: Vec::new(),
-              address: None,
-            },
-          })
-          .collect(),
-        blockhash: Some(block.block_hash()),
-        confirmations: Some(self.block_count()?),
-        time: Some(time),
-        blocktime: Some(time),
-      }));
+  fn get_transaction_info(&self, txid: Txid) -> Result<Option<(Transaction, Option<u32>)>> {
+    if txid == self.genesis_block_coinbase_txid {
+      return Ok(Some((
+        self.genesis_block_coinbase_transaction.clone(),
+        Some(self.block_count()?),
+      )));
     }
 
-    self
-      .client
-      .get_raw_transaction_info(txid, None)
-      .into_option()
+    Ok(
+      self
+        .client
+        .get_raw_transaction_info_ext(txid)?
+        .map(|info| (info.hex, info.confirmations)),
+    )
   }
 
   pub fn get_transaction(&self, txid: Txid) -> Result<Option<Transaction>> {
@@ -1737,15 +1835,14 @@ impl Index {
       return Ok(Some(self.genesis_block_coinbase_transaction.clone()));
     }
 
-    if self.index_transactions {
-      if let Some(transaction) = self
+    if self.index_transactions
+      && let Some(transaction) = self
         .database
         .begin_read()?
         .open_table(TRANSACTION_ID_TO_TRANSACTION)?
         .get(&txid.store())?
-      {
-        return Ok(Some(consensus::encode::deserialize(transaction.value())?));
-      }
+    {
+      return Ok(Some(consensus::encode::deserialize(transaction.value())?));
     }
 
     self.client.get_raw_transaction(&txid, None).into_option()
@@ -1798,8 +1895,8 @@ impl Index {
       let sat_ranges = utxo_entry.value().parse(self).sat_ranges();
 
       let mut offset = 0;
-      for chunk in sat_ranges.chunks_exact(11) {
-        let (start, end) = SatRange::load(chunk.try_into().unwrap());
+      for chunk in sat_ranges.as_chunks::<11>().0 {
+        let (start, end) = SatRange::load(*chunk);
         if start <= sat && sat < end {
           return Ok(Some(SatPoint {
             outpoint: Entry::load(*outpoint.value()),
@@ -1838,8 +1935,8 @@ impl Index {
       let sat_ranges = utxo_entry.value().parse(self).sat_ranges();
 
       let mut offset = 0;
-      for sat_range in sat_ranges.chunks_exact(11) {
-        let (start, end) = SatRange::load(sat_range.try_into().unwrap());
+      for sat_range in sat_ranges.as_chunks::<11>().0 {
+        let (start, end) = SatRange::load(*sat_range);
 
         if end > range_start && start < range_end {
           let overlap_start = start.max(range_start);
@@ -1883,8 +1980,10 @@ impl Index {
             .value()
             .parse(self)
             .sat_ranges()
-            .chunks_exact(11)
-            .map(|chunk| SatRange::load(chunk.try_into().unwrap()))
+            .as_chunks::<11>()
+            .0
+            .iter()
+            .map(|chunk| SatRange::load(*chunk))
             .collect::<Vec<(u64, u64)>>()
         }),
     )
@@ -1902,10 +2001,7 @@ impl Index {
             .get(&outpoint.store())?
             .is_none()
         } else {
-          self
-            .client
-            .get_tx_out(&outpoint.txid, outpoint.vout, Some(true))?
-            .is_none()
+          self.client.get_tx_out_ext(outpoint)?.is_none()
         },
     )
   }
@@ -1919,11 +2015,7 @@ impl Index {
       return Ok(true);
     }
 
-    let Some(info) = self
-      .client
-      .get_raw_transaction_info(&outpoint.txid, None)
-      .into_option()?
-    else {
+    let Some(info) = self.client.get_raw_transaction_info_ext(outpoint.txid)? else {
       return Ok(false);
     };
 
@@ -1931,7 +2023,7 @@ impl Index {
       return Ok(false);
     }
 
-    if outpoint.vout.into_usize() >= info.vout.len() {
+    if outpoint.vout.into_usize() >= info.hex.output.len() {
       return Ok(false);
     }
 
@@ -2388,6 +2480,7 @@ impl Index {
         number: entry.inscription_number,
         parents,
         previous,
+        properties: inscription.properties(),
         rune,
         sat: entry.sat,
         satpoint,
@@ -2472,12 +2565,14 @@ impl Index {
           // unbound inscriptions should not be assigned to a sat
           assert_ne!(satpoint.outpoint, unbound_outpoint());
 
-          assert!(rtx
-            .open_multimap_table(SAT_TO_SEQUENCE_NUMBER)
-            .unwrap()
-            .get(&sat)
-            .unwrap()
-            .any(|entry| entry.unwrap().value() == sequence_number));
+          assert!(
+            rtx
+              .open_multimap_table(SAT_TO_SEQUENCE_NUMBER)
+              .unwrap()
+              .get(&sat)
+              .unwrap()
+              .any(|entry| entry.unwrap().value() == sequence_number)
+          );
 
           // we do not track common sats (only the sat ranges)
           if !Sat(sat).common() {
@@ -2651,28 +2746,30 @@ impl Index {
     } else {
       indexed = self.contains_output(&outpoint)?;
 
-      if let Some(result) = self.get_unspent_or_unconfirmed_output(&outpoint.txid, outpoint.vout)? {
-        confirmations = result.confirmations;
+      if let Some((output, output_confirmations)) =
+        self.get_unspent_or_unconfirmed_output(outpoint)?
+      {
+        confirmations = output_confirmations;
         spent = false;
-        txout = TxOut {
-          value: result.value,
-          script_pubkey: ScriptBuf::from_bytes(result.script_pub_key.hex),
-        };
+        txout = output;
       } else {
-        let Some(result) = self.get_transaction_info(&outpoint.txid)? else {
+        let Some((transaction, transaction_confirmations)) =
+          self.get_transaction_info(outpoint.txid)?
+        else {
           return Ok(None);
         };
 
-        let Some(output) = result.vout.into_iter().nth(outpoint.vout.into_usize()) else {
+        let Some(output) = transaction
+          .output
+          .into_iter()
+          .nth(outpoint.vout.into_usize())
+        else {
           return Ok(None);
         };
 
-        confirmations = result.confirmations.unwrap_or_default();
+        confirmations = transaction_confirmations.unwrap_or_default();
         spent = true;
-        txout = TxOut {
-          value: output.value,
-          script_pubkey: ScriptBuf::from_bytes(output.script_pub_key.hex),
-        };
+        txout = output;
       }
     };
 
@@ -3734,8 +3831,17 @@ mod tests {
     let delimiter = if cfg!(windows) { '\\' } else { '/' };
 
     assert_eq!(
-      Context::builder().tempdir(tempdir).try_build().err().unwrap().to_string(),
-      format!("index at `{}{delimiter}regtest{delimiter}index.redb` appears to have been built with an older, incompatible version of ord, consider deleting and rebuilding the index: index schema 0, ord schema {SCHEMA_VERSION}", path.display()));
+      Context::builder()
+        .tempdir(tempdir)
+        .try_build()
+        .err()
+        .unwrap()
+        .to_string(),
+      format!(
+        "index at `{}{delimiter}regtest{delimiter}index.redb` appears to have been built with an older, incompatible version of ord, consider deleting and rebuilding the index: index schema 0, ord schema {SCHEMA_VERSION}",
+        path.display()
+      )
+    );
   }
 
   #[test]
@@ -3761,8 +3867,18 @@ mod tests {
     let delimiter = if cfg!(windows) { '\\' } else { '/' };
 
     assert_eq!(
-      Context::builder().tempdir(tempdir).try_build().err().unwrap().to_string(),
-      format!("index at `{}{delimiter}regtest{delimiter}index.redb` appears to have been built with a newer, incompatible version of ord, consider updating ord: index schema {}, ord schema {SCHEMA_VERSION}", path.display(), u64::MAX));
+      Context::builder()
+        .tempdir(tempdir)
+        .try_build()
+        .err()
+        .unwrap()
+        .to_string(),
+      format!(
+        "index at `{}{delimiter}regtest{delimiter}index.redb` appears to have been built with a newer, incompatible version of ord, consider updating ord: index schema {}, ord schema {SCHEMA_VERSION}",
+        path.display(),
+        u64::MAX
+      )
+    );
   }
 
   #[test]
@@ -3892,23 +4008,27 @@ mod tests {
         Some(50 * COIN_VALUE),
       );
 
-      assert!(context
-        .index
-        .get_inscription_by_id(InscriptionId {
-          txid: second,
-          index: 0
-        })
-        .unwrap()
-        .is_some());
+      assert!(
+        context
+          .index
+          .get_inscription_by_id(InscriptionId {
+            txid: second,
+            index: 0
+          })
+          .unwrap()
+          .is_some()
+      );
 
-      assert!(context
-        .index
-        .get_inscription_by_id(InscriptionId {
-          txid: second,
-          index: 0
-        })
-        .unwrap()
-        .is_some());
+      assert!(
+        context
+          .index
+          .get_inscription_by_id(InscriptionId {
+            txid: second,
+            index: 0
+          })
+          .unwrap()
+          .is_some()
+      );
     }
   }
 
@@ -5048,13 +5168,15 @@ mod tests {
 
       let inscription_id = InscriptionId { txid, index: 0 };
 
-      assert!(context
-        .index
-        .get_inscription_entry(inscription_id)
-        .unwrap()
-        .unwrap()
-        .parents
-        .is_empty());
+      assert!(
+        context
+          .index
+          .get_inscription_entry(inscription_id)
+          .unwrap()
+          .unwrap()
+          .parents
+          .is_empty()
+      );
     }
   }
 
@@ -5095,13 +5217,15 @@ mod tests {
 
       let inscription_id = InscriptionId { txid, index: 0 };
 
-      assert!(context
-        .index
-        .get_inscription_entry(inscription_id)
-        .unwrap()
-        .unwrap()
-        .parents
-        .is_empty());
+      assert!(
+        context
+          .index
+          .get_inscription_entry(inscription_id)
+          .unwrap()
+          .unwrap()
+          .parents
+          .is_empty()
+      );
     }
   }
 
@@ -5653,11 +5777,13 @@ mod tests {
           Inscription {
             content_type: Some("text/plain".into()),
             body: Some("hello".into()),
-            parents: vec![parent_inscription_id
-              .value()
-              .into_iter()
-              .chain(iter::once(0))
-              .collect()],
+            parents: vec![
+              parent_inscription_id
+                .value()
+                .into_iter()
+                .chain(iter::once(0))
+                .collect(),
+            ],
             ..default()
           }
           .to_witness(),
@@ -5669,13 +5795,15 @@ mod tests {
 
       let inscription_id = InscriptionId { txid, index: 0 };
 
-      assert!(context
-        .index
-        .get_inscription_entry(inscription_id)
-        .unwrap()
-        .unwrap()
-        .parents
-        .is_empty());
+      assert!(
+        context
+          .index
+          .get_inscription_entry(inscription_id)
+          .unwrap()
+          .unwrap()
+          .parents
+          .is_empty()
+      );
     }
   }
 
@@ -6482,20 +6610,24 @@ mod tests {
     let context = Context::builder().build();
 
     assert!(!context.index.is_output_spent(OutPoint::null()).unwrap());
-    assert!(!context
-      .index
-      .is_output_spent(Chain::Mainnet.genesis_coinbase_outpoint())
-      .unwrap());
+    assert!(
+      !context
+        .index
+        .is_output_spent(Chain::Mainnet.genesis_coinbase_outpoint())
+        .unwrap()
+    );
 
     context.mine_blocks(1);
 
-    assert!(!context
-      .index
-      .is_output_spent(OutPoint {
-        txid: context.core.tx(1, 0).compute_txid(),
-        vout: 0,
-      })
-      .unwrap());
+    assert!(
+      !context
+        .index
+        .is_output_spent(OutPoint {
+          txid: context.core.tx(1, 0).compute_txid(),
+          vout: 0,
+        })
+        .unwrap()
+    );
 
     context.core.broadcast_tx(TransactionTemplate {
       inputs: &[(1, 0, 0, Default::default())],
@@ -6504,54 +6636,66 @@ mod tests {
 
     context.mine_blocks(1);
 
-    assert!(context
-      .index
-      .is_output_spent(OutPoint {
-        txid: context.core.tx(1, 0).compute_txid(),
-        vout: 0,
-      })
-      .unwrap());
+    assert!(
+      context
+        .index
+        .is_output_spent(OutPoint {
+          txid: context.core.tx(1, 0).compute_txid(),
+          vout: 0,
+        })
+        .unwrap()
+    );
   }
 
   #[test]
   fn is_output_in_active_chain() {
     let context = Context::builder().build();
 
-    assert!(context
-      .index
-      .is_output_in_active_chain(OutPoint::null())
-      .unwrap());
+    assert!(
+      context
+        .index
+        .is_output_in_active_chain(OutPoint::null())
+        .unwrap()
+    );
 
-    assert!(context
-      .index
-      .is_output_in_active_chain(Chain::Mainnet.genesis_coinbase_outpoint())
-      .unwrap());
+    assert!(
+      context
+        .index
+        .is_output_in_active_chain(Chain::Mainnet.genesis_coinbase_outpoint())
+        .unwrap()
+    );
 
     context.mine_blocks(1);
 
-    assert!(context
-      .index
-      .is_output_in_active_chain(OutPoint {
-        txid: context.core.tx(1, 0).compute_txid(),
-        vout: 0,
-      })
-      .unwrap());
+    assert!(
+      context
+        .index
+        .is_output_in_active_chain(OutPoint {
+          txid: context.core.tx(1, 0).compute_txid(),
+          vout: 0,
+        })
+        .unwrap()
+    );
 
-    assert!(!context
-      .index
-      .is_output_in_active_chain(OutPoint {
-        txid: context.core.tx(1, 0).compute_txid(),
-        vout: 1,
-      })
-      .unwrap());
+    assert!(
+      !context
+        .index
+        .is_output_in_active_chain(OutPoint {
+          txid: context.core.tx(1, 0).compute_txid(),
+          vout: 1,
+        })
+        .unwrap()
+    );
 
-    assert!(!context
-      .index
-      .is_output_in_active_chain(OutPoint {
-        txid: Txid::all_zeros(),
-        vout: 0,
-      })
-      .unwrap());
+    assert!(
+      !context
+        .index
+        .is_output_in_active_chain(OutPoint {
+          txid: Txid::all_zeros(),
+          vout: 0,
+        })
+        .unwrap()
+    );
   }
 
   #[test]
@@ -6973,5 +7117,63 @@ mod tests {
     // good error messages in older versions, the schema statistic key must be
     // zero
     assert_eq!(Statistic::Schema.key(), 0);
+  }
+
+  #[test]
+  fn same_tx_forward_parent_reference_does_not_panic() {
+    for context in Context::configurations() {
+      context.mine_blocks(2);
+
+      let coinbase_1 = context.core.tx(1, 0);
+      let coinbase_2 = context.core.tx(2, 0);
+
+      let mut tx = Transaction {
+        version: Version(2),
+        lock_time: LockTime::ZERO,
+        input: vec![
+          TxIn {
+            previous_output: OutPoint::new(coinbase_1.compute_txid(), 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+          },
+          TxIn {
+            previous_output: OutPoint::new(coinbase_2.compute_txid(), 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+          },
+        ],
+        output: vec![TxOut {
+          value: coinbase_1.output[0].value + coinbase_2.output[0].value,
+          script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::all_zeros()),
+        }],
+      };
+
+      let txid = tx.compute_txid();
+
+      let forward_parent_id = InscriptionId { txid, index: 1 };
+
+      tx.input[0].witness = Inscription {
+        content_type: Some("text/plain".into()),
+        body: Some("foo".into()),
+        parents: vec![forward_parent_id.value()],
+        ..default()
+      }
+      .to_witness();
+
+      tx.input[1].witness = inscription("text/plain", "bar").to_witness();
+
+      context.core.state().mempool.push(tx);
+
+      context.mine_blocks(1);
+
+      let child_id = InscriptionId { txid, index: 0 };
+
+      assert_eq!(
+        context.index.get_parents_by_inscription_id(child_id),
+        Vec::<InscriptionId>::new(),
+      );
+    }
   }
 }

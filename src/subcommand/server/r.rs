@@ -1,5 +1,25 @@
 use super::*;
 
+pub(super) async fn block(
+  Extension(index): Extension<Arc<Index>>,
+  Path(DeserializeFromStr(query)): Path<DeserializeFromStr<query::Block>>,
+) -> ServerResult<Json<String>> {
+  task::block_in_place(|| {
+    let hash = match query {
+      query::Block::Hash(hash) => hash,
+      query::Block::Height(height) => index
+        .block_hash(Some(height))?
+        .ok_or_not_found(|| format!("block {height}"))?,
+    };
+
+    Ok(Json(
+      index
+        .get_block_hex(hash)?
+        .ok_or_not_found(|| format!("block {hash}"))?,
+    ))
+  })
+}
+
 pub(super) async fn blockhash(
   Extension(index): Extension<Arc<Index>>,
 ) -> ServerResult<Json<String>> {
@@ -196,8 +216,7 @@ pub(super) async fn children_paginated(
   task::block_in_place(|| {
     let Some(parent) = index.get_inscription_entry(parent)? else {
       return Err(ServerError::NotFound(format!(
-        "inscription {} not found",
-        parent
+        "inscription {parent} not found"
       )));
     };
 
@@ -211,11 +230,30 @@ pub(super) async fn children_paginated(
 }
 
 pub(super) async fn content(
-  Extension(index): Extension<Arc<Index>>,
-  Extension(settings): Extension<Arc<Settings>>,
-  Extension(server_config): Extension<Arc<ServerConfig>>,
+  index: Extension<Arc<Index>>,
+  settings: Extension<Arc<Settings>>,
+  server_config: Extension<Arc<ServerConfig>>,
   Path(inscription_id): Path<InscriptionId>,
   accept_encoding: AcceptEncoding,
+) -> ServerResult {
+  content_inner(
+    &index,
+    &settings,
+    &server_config,
+    inscription_id,
+    accept_encoding,
+    true,
+  )
+  .await
+}
+
+pub(super) async fn content_inner(
+  index: &Index,
+  settings: &Settings,
+  server_config: &ServerConfig,
+  inscription_id: InscriptionId,
+  accept_encoding: AcceptEncoding,
+  cache: bool,
 ) -> ServerResult {
   task::block_in_place(|| {
     if settings.is_hidden(inscription_id) {
@@ -235,7 +273,7 @@ pub(super) async fn content(
     }
 
     Ok(
-      content_response(inscription, accept_encoding, &server_config)?
+      content_response(inscription, accept_encoding, server_config, cache)?
         .ok_or_not_found(|| format!("inscription {inscription_id} content"))?
         .into_response(),
     )
@@ -246,6 +284,7 @@ pub(super) fn content_response(
   inscription: Inscription,
   accept_encoding: AcceptEncoding,
   server_config: &ServerConfig,
+  cache: bool,
 ) -> ServerResult<Option<(HeaderMap, Vec<u8>)>> {
   let mut headers = HeaderMap::new();
 
@@ -261,7 +300,9 @@ pub(super) fn content_response(
         );
     }
     Some(origin) => {
-      let csp = format!("default-src {origin}/content/ {origin}/blockheight {origin}/blockhash {origin}/blockhash/ {origin}/blocktime {origin}/r/ 'unsafe-eval' 'unsafe-inline' data: blob:");
+      let csp = format!(
+        "default-src {origin}/content/ {origin}/blockheight {origin}/blockhash {origin}/blockhash/ {origin}/blocktime {origin}/r/ 'unsafe-eval' 'unsafe-inline' data: blob:"
+      );
       headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_str(&csp).map_err(|err| ServerError::Internal(Error::from(err)))?,
@@ -271,7 +312,11 @@ pub(super) fn content_response(
 
   headers.insert(
     header::CACHE_CONTROL,
-    HeaderValue::from_static("public, max-age=1209600, immutable"),
+    HeaderValue::from_static(if cache {
+      "public, max-age=1209600, immutable"
+    } else {
+      "no-store"
+    }),
   );
 
   headers.insert(
@@ -285,14 +330,14 @@ pub(super) fn content_response(
   if let Some(content_encoding) = inscription.content_encoding() {
     if accept_encoding.is_acceptable(&content_encoding) {
       headers.insert(header::CONTENT_ENCODING, content_encoding);
-    } else if server_config.decompress && content_encoding == "br" {
+    } else if server_config.decompress && content_encoding == BROTLI {
       let Some(body) = inscription.into_body() else {
         return Ok(None);
       };
 
       let mut decompressed = Vec::new();
 
-      Decompressor::new(body.as_slice(), 4096)
+      brotli::Decompressor::new(body.as_slice(), BROTLI_BUFFER_SIZE)
         .read_to_end(&mut decompressed)
         .map_err(|err| ServerError::Internal(err.into()))?;
 
@@ -320,8 +365,7 @@ pub(super) async fn inscription(
   task::block_in_place(|| {
     let Some(inscription) = index.get_inscription_by_id(inscription_id)? else {
       return Err(ServerError::NotFound(format!(
-        "inscription {} not found",
-        inscription_id
+        "inscription {inscription_id} not found",
       )));
     };
 
@@ -387,8 +431,7 @@ pub(super) async fn metadata(
   task::block_in_place(|| {
     let Some(inscription) = index.get_inscription_by_id(inscription_id)? else {
       return Err(ServerError::NotFound(format!(
-        "inscription {} not found",
-        inscription_id
+        "inscription {inscription_id} not found"
       )));
     };
 
@@ -476,7 +519,7 @@ pub(super) async fn sat(
 pub(super) async fn sat_at_index(
   Extension(index): Extension<Arc<Index>>,
   Path((DeserializeFromStr(sat), inscription_index)): Path<(DeserializeFromStr<Sat>, isize)>,
-) -> ServerResult<Json<api::SatInscription>> {
+) -> ServerResult<(HeaderMap, Json<api::SatInscription>)> {
   task::block_in_place(|| {
     if !index.has_sat_index() {
       return Err(ServerError::NotFound(
@@ -486,7 +529,13 @@ pub(super) async fn sat_at_index(
 
     let id = index.get_inscription_id_by_sat_indexed(sat, inscription_index)?;
 
-    Ok(Json(api::SatInscription { id }))
+    let mut headers = HeaderMap::new();
+
+    if inscription_index < 0 {
+      headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+
+    Ok((headers, Json(api::SatInscription { id })))
   })
 }
 
@@ -522,12 +571,13 @@ pub(super) async fn sat_at_index_content(
       .ok_or_not_found(|| format!("inscription on sat {sat}"))
   })?;
 
-  content(
-    index,
-    settings,
-    server_config,
-    Path(inscription_id),
+  content_inner(
+    &index,
+    &settings,
+    &server_config,
+    inscription_id,
     accept_encoding,
+    inscription_index >= 0,
   )
   .await
 }
@@ -587,7 +637,7 @@ pub(super) async fn undelegated_content(
       .ok_or_not_found(|| format!("inscription {inscription_id}"))?;
 
     Ok(
-      r::content_response(inscription, accept_encoding, &server_config)?
+      r::content_response(inscription, accept_encoding, &server_config, true)?
         .ok_or_not_found(|| format!("inscription {inscription_id} content"))?
         .into_response(),
     )

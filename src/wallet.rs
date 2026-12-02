@@ -3,7 +3,6 @@ use {
   batch::ParentInfo,
   bitcoin::{
     bip32::{ChildNumber, DerivationPath, Xpriv},
-    psbt::Psbt,
     secp256k1::Secp256k1,
   },
   bitcoincore_rpc::json::ImportDescriptors,
@@ -12,8 +11,11 @@ use {
   index::entry::Entry,
   indicatif::{ProgressBar, ProgressStyle},
   log::log_enabled,
-  miniscript::descriptor::{DescriptorSecretKey, DescriptorXKey, Wildcard},
-  redb::{Database, DatabaseError, ReadableTable, RepairSession, StorageError, TableDefinition},
+  miniscript::descriptor::{DescriptorSecretKey, DescriptorXKey, KeyMap, Wildcard},
+  redb::{
+    Database, DatabaseError, ReadableDatabase, ReadableTable, RepairSession, StorageError,
+    TableDefinition,
+  },
   std::sync::Once,
   transaction_builder::TransactionBuilder,
 };
@@ -232,6 +234,32 @@ impl Wallet {
     )
   }
 
+  pub(crate) fn missing_inscriptions(
+    &self,
+    inscription_ids: &[InscriptionId],
+  ) -> Result<Vec<InscriptionId>> {
+    if inscription_ids.is_empty() {
+      return Ok(Vec::new());
+    }
+
+    let response = self
+      .ord_client
+      .post(self.rpc_url.join("/missing").unwrap())
+      .json(&inscription_ids)
+      .header(reqwest::header::ACCEPT, "application/json")
+      .send()?;
+
+    if !response.status().is_success() {
+      bail!(
+        "failed to check missing inscriptions: {} {}",
+        response.status(),
+        response.text()?,
+      );
+    }
+
+    Ok(response.json()?)
+  }
+
   pub(crate) fn get_inscriptions_in_output(
     &self,
     output: &OutPoint,
@@ -336,6 +364,16 @@ impl Wallet {
         .bitcoin_client
         .call::<Address<NetworkUnchecked>>("getrawchangeaddress", &["bech32m".into()])
         .context("could not get change addresses from wallet")?
+        .require_network(self.chain().network())?,
+    )
+  }
+
+  pub(crate) fn get_receive_address(&self) -> Result<Address> {
+    Ok(
+      self
+        .bitcoin_client
+        .get_new_address(None, Some(bitcoincore_rpc::json::AddressType::Bech32m))
+        .context("could not get receive addresses from wallet")?
         .require_network(self.chain().network())?,
     )
   }
@@ -454,7 +492,7 @@ impl Wallet {
         return Err(anyhow!(
           "Failed to send reveal transaction: {err}\nCommit tx {} will be recovered once mined",
           entry.commit.compute_txid()
-        ))
+        ));
       }
     };
 
@@ -478,7 +516,10 @@ impl Wallet {
       .count();
 
     if tr != 2 || descriptors.len() != 2 + rawtr {
-      bail!("wallet \"{}\" contains unexpected output descriptors, and does not appear to be an `ord` wallet, create a new wallet with `ord wallet create`", wallet_name);
+      bail!(
+        "wallet \"{}\" contains unexpected output descriptors, and does not appear to be an `ord` wallet, create a new wallet with `ord wallet create`",
+        wallet_name
+      );
     }
 
     Ok(descriptors)
@@ -562,10 +603,8 @@ impl Wallet {
         wildcard: Wildcard::Unhardened,
       });
 
-      let public_key = secret_key.to_public(&secp)?;
-
-      let mut key_map = BTreeMap::new();
-      key_map.insert(public_key.clone(), secret_key);
+      let mut key_map = KeyMap::new();
+      let public_key = key_map.insert(&secp, secret_key)?;
 
       let descriptor = miniscript::descriptor::Descriptor::new_tr(public_key, None)?;
 
@@ -685,18 +724,15 @@ impl Wallet {
             .unwrap_or(0);
 
           match schema_version.cmp(&SCHEMA_VERSION) {
-            cmp::Ordering::Less =>
-              bail!(
-                "wallet database at `{}` appears to have been built with an older, incompatible version of ord, consider deleting and rebuilding the index: index schema {schema_version}, ord schema {SCHEMA_VERSION}",
-                path.display()
-              ),
-            cmp::Ordering::Greater =>
-              bail!(
-                "wallet database at `{}` appears to have been built with a newer, incompatible version of ord, consider updating ord: index schema {schema_version}, ord schema {SCHEMA_VERSION}",
-                path.display()
-              ),
-            cmp::Ordering::Equal => {
-            }
+            cmp::Ordering::Less => bail!(
+              "wallet database at `{}` appears to have been built with an older, incompatible version of ord, consider deleting and rebuilding the index: index schema {schema_version}, ord schema {SCHEMA_VERSION}",
+              path.display()
+            ),
+            cmp::Ordering::Greater => bail!(
+              "wallet database at `{}` appears to have been built with a newer, incompatible version of ord, consider updating ord: index schema {schema_version}, ord schema {SCHEMA_VERSION}",
+              path.display()
+            ),
+            cmp::Ordering::Equal => {}
           }
         }
 
@@ -881,6 +917,7 @@ impl Wallet {
       self.bitcoin_client(),
       fee_rate,
       &unfunded_transaction,
+      None,
     )?)?;
 
     Ok(unsigned_transaction)
@@ -984,22 +1021,22 @@ impl Wallet {
     let mut input_rune_balances: BTreeMap<Rune, u128> = BTreeMap::new();
 
     for (output, runes) in balances {
-      if let Some(balance) = runes.get(&spaced_rune.rune) {
-        if *balance > 0 {
-          for (rune, balance) in runes {
-            *input_rune_balances.entry(rune).or_default() += balance;
-          }
+      if let Some(balance) = runes.get(&spaced_rune.rune)
+        && *balance > 0
+      {
+        for (rune, balance) in runes {
+          *input_rune_balances.entry(rune).or_default() += balance;
+        }
 
-          inputs.push(output);
+        inputs.push(output);
 
-          if input_rune_balances
-            .get(&spaced_rune.rune)
-            .cloned()
-            .unwrap_or_default()
-            >= amount
-          {
-            break;
-          }
+        if input_rune_balances
+          .get(&spaced_rune.rune)
+          .cloned()
+          .unwrap_or_default()
+          >= amount
+        {
+          break;
         }
       }
     }
@@ -1112,7 +1149,7 @@ impl Wallet {
     };
 
     let unsigned_transaction =
-      fund_raw_transaction(self.bitcoin_client(), fee_rate, &unfunded_transaction)?;
+      fund_raw_transaction(self.bitcoin_client(), fee_rate, &unfunded_transaction, None)?;
 
     let unsigned_transaction = consensus::encode::deserialize(&unsigned_transaction)?;
 
@@ -1148,5 +1185,13 @@ impl Wallet {
         )?
         .balance_change,
     )
+  }
+
+  pub(crate) fn ord_client(&self) -> reqwest::blocking::Client {
+    self.ord_client.clone()
+  }
+
+  pub(crate) fn rpc_url(&self) -> &Url {
+    &self.rpc_url
   }
 }

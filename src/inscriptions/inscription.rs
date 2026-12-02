@@ -3,10 +3,14 @@ use {
   anyhow::ensure,
   axum::http::header::HeaderValue,
   bitcoin::blockdata::opcodes,
-  brotli::enc::{writer::CompressorWriter, BrotliEncoderParams},
+  brotli::enc::{
+    BrotliEncoderParams, backward_references::BrotliEncoderMode, writer::CompressorWriter,
+  },
   io::Write,
-  std::str,
 };
+
+const MAX_COMPRESSED_PROPERTIES_SIZE: usize = 4_000_000;
+const MAX_PROPERTIES_COMPRESSION_RATIO: usize = 30;
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize, Eq, Default)]
 pub struct Inscription {
@@ -21,6 +25,7 @@ pub struct Inscription {
   pub parents: Vec<Vec<u8>>,
   pub pointer: Option<Vec<u8>>,
   pub properties: Option<Vec<u8>>,
+  pub property_encoding: Option<Vec<u8>>,
   pub rune: Option<Vec<u8>>,
   pub unrecognized_even_field: bool,
 }
@@ -46,38 +51,8 @@ impl Inscription {
       let content_type = Media::content_type_for_path(path)?.0;
 
       let (body, content_encoding) = if compress {
-        let compression_mode = Media::content_type_for_path(path)?.1;
-        let mut compressed = Vec::new();
-
-        {
-          CompressorWriter::with_params(
-            &mut compressed,
-            body.len(),
-            &BrotliEncoderParams {
-              lgblock: 24,
-              lgwin: 24,
-              mode: compression_mode,
-              quality: 11,
-              size_hint: body.len(),
-              ..default()
-            },
-          )
-          .write_all(&body)?;
-
-          let mut decompressor = brotli::Decompressor::new(compressed.as_slice(), compressed.len());
-
-          let mut decompressed = Vec::new();
-
-          decompressor.read_to_end(&mut decompressed)?;
-
-          ensure!(decompressed == body, "decompression roundtrip failed");
-        }
-
-        if compressed.len() < body.len() {
-          (compressed, Some("br".as_bytes().to_vec()))
-        } else {
-          (body, None)
-        }
+        let mode = Media::content_type_for_path(path)?.1;
+        Self::compress(mode, body)?
       } else {
         (body, None)
       };
@@ -94,18 +69,23 @@ impl Inscription {
       (None, None, None)
     };
 
+    let (properties, property_encoding) = Self::encode_properties(compress, &properties)?;
+
     Ok(Self {
       body,
       content_encoding,
       content_type: content_type.map(|content_type| content_type.into()),
       delegate: delegate.map(|delegate| delegate.value()),
+      duplicate_field: false,
+      incomplete_field: false,
       metadata,
       metaprotocol: metaprotocol.map(|metaprotocol| metaprotocol.into_bytes()),
       parents: parents.iter().map(|parent| parent.value()).collect(),
       pointer: pointer.map(Self::pointer_value),
+      property_encoding,
+      properties,
       rune: rune.map(|rune| rune.commitment()),
-      properties: properties.to_cbor(),
-      ..default()
+      unrecognized_even_field: false,
     })
   }
 
@@ -117,6 +97,89 @@ impl Inscription {
     }
 
     bytes
+  }
+
+  fn encode_properties(
+    compress: bool,
+    properties: &Properties,
+  ) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>)> {
+    let Some(inline) = properties.to_inline_cbor() else {
+      return Ok((None, None));
+    };
+
+    let packed = properties.to_packed_cbor().unwrap();
+
+    let mut candidates = vec![(inline.clone(), None), (packed.clone(), None)];
+
+    if compress {
+      if let (cbor, Some(encoding)) = Self::compress_properties(inline)? {
+        candidates.push((cbor, Some(encoding)))
+      }
+
+      if let (cbor, Some(encoding)) = Self::compress_properties(packed)? {
+        candidates.push((cbor, Some(encoding)))
+      }
+    }
+
+    let (bytes, encoding) = candidates
+      .into_iter()
+      .min_by_key(|(bytes, _)| bytes.len())
+      .unwrap();
+
+    Ok((Some(bytes), encoding))
+  }
+
+  fn compress_properties(cbor: Vec<u8>) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let len = cbor.len();
+
+    ensure! {
+      len <= MAX_COMPRESSED_PROPERTIES_SIZE,
+      "properties size of {len} bytes exceeds {MAX_COMPRESSED_PROPERTIES_SIZE} byte limit",
+    }
+
+    let (compressed, encoding) = Self::compress(BrotliEncoderMode::BROTLI_MODE_GENERIC, cbor)?;
+
+    if encoding.is_some() {
+      ensure! {
+        len / compressed.len() <= MAX_PROPERTIES_COMPRESSION_RATIO,
+        "property compression over {MAX_PROPERTIES_COMPRESSION_RATIO}:1",
+      }
+    }
+
+    Ok((compressed, encoding))
+  }
+
+  fn compress(mode: BrotliEncoderMode, data: Vec<u8>) -> Result<(Vec<u8>, Option<Vec<u8>>), Error> {
+    let mut compressor = CompressorWriter::with_params(
+      Vec::new(),
+      data.len(),
+      &BrotliEncoderParams {
+        lgblock: 24,
+        lgwin: 24,
+        mode,
+        quality: 11,
+        size_hint: data.len(),
+        ..default()
+      },
+    );
+
+    compressor.write_all(&data)?;
+
+    let compressed = compressor.into_inner();
+
+    let mut decompressor = brotli::Decompressor::new(compressed.as_slice(), compressed.len());
+
+    let mut decompressed = Vec::new();
+
+    decompressor.read_to_end(&mut decompressed)?;
+
+    assert!(decompressed == data, "decompression roundtrip failed");
+
+    if compressed.len() < data.len() {
+      Ok((compressed, Some(BROTLI.as_bytes().into())))
+    } else {
+      Ok((data, None))
+    }
   }
 
   pub fn append_reveal_script_to_builder(&self, mut builder: script::Builder) -> script::Builder {
@@ -134,6 +197,7 @@ impl Inscription {
     Tag::Metadata.append(&mut builder, &self.metadata);
     Tag::Rune.append(&mut builder, &self.rune);
     Tag::Properties.append(&mut builder, &self.properties);
+    Tag::PropertyEncoding.append(&mut builder, &self.property_encoding);
 
     if let Some(body) = &self.body {
       builder = builder.push_slice(envelope::BODY_TAG);
@@ -261,9 +325,8 @@ impl Inscription {
     const BVM_NETWORK: &[u8] = b"<body style=\"background:#F61;color:#fff;\">\
                         <h1 style=\"height:100%\">bvm.network</h1></body>";
 
-    lazy_static! {
-      static ref BRC_420: Regex = Regex::new(r"^\s*/content/[[:xdigit:]]{64}i\d+\s*$").unwrap();
-    }
+    static BRC_420: LazyLock<Regex> =
+      LazyLock::new(|| Regex::new(r"^\s*/content/[[:xdigit:]]{64}i\d+\s*$").unwrap());
 
     self
       .body()
@@ -273,13 +336,50 @@ impl Inscription {
       || matches!(self.media(), Media::Code(_) | Media::Text | Media::Unknown)
   }
 
-  pub(crate) fn gallery(&self) -> Vec<InscriptionId> {
+  pub(crate) fn properties(&self) -> Properties {
     self
-      .properties
-      .as_ref()
-      .map(|cbor| Properties::from_cbor(cbor))
+      .properties_cbor()
+      .map(|cbor| Properties::from_cbor(&cbor))
       .unwrap_or_default()
-      .gallery
+  }
+
+  fn properties_cbor(&self) -> Option<Cow<[u8]>> {
+    let value = self.properties.as_deref()?;
+
+    if let Some(encoding) = &self.property_encoding {
+      if encoding != BROTLI.as_bytes() {
+        return None;
+      }
+
+      let max = value
+        .len()
+        .saturating_mul(MAX_PROPERTIES_COMPRESSION_RATIO)
+        .min(MAX_COMPRESSED_PROPERTIES_SIZE);
+
+      let mut decompressor = brotli::Decompressor::new(value, BROTLI_BUFFER_SIZE);
+
+      let mut value = Vec::new();
+
+      let mut buffer = vec![0; BROTLI_BUFFER_SIZE];
+
+      loop {
+        let n = decompressor.read(&mut buffer).ok()?;
+
+        if n == 0 {
+          break;
+        }
+
+        if value.len() + n > max {
+          return None;
+        }
+
+        value.extend_from_slice(&buffer[..n]);
+      }
+
+      Some(Cow::Owned(value))
+    } else {
+      Some(Cow::Borrowed(value))
+    }
   }
 }
 
@@ -456,32 +556,38 @@ mod tests {
 
   #[test]
   fn inscription_with_no_parent_field_has_no_parent() {
-    assert!(Inscription {
-      parents: Vec::new(),
-      ..default()
-    }
-    .parents()
-    .is_empty());
+    assert!(
+      Inscription {
+        parents: Vec::new(),
+        ..default()
+      }
+      .parents()
+      .is_empty()
+    );
   }
 
   #[test]
   fn inscription_with_parent_field_shorter_than_txid_length_has_no_parent() {
-    assert!(Inscription {
-      parents: vec![Vec::new()],
-      ..default()
-    }
-    .parents()
-    .is_empty());
+    assert!(
+      Inscription {
+        parents: vec![Vec::new()],
+        ..default()
+      }
+      .parents()
+      .is_empty()
+    );
   }
 
   #[test]
   fn inscription_with_parent_field_longer_than_txid_and_index_has_no_parent() {
-    assert!(Inscription {
-      parents: vec![vec![1; 37]],
-      ..default()
-    }
-    .parents()
-    .is_empty());
+    assert!(
+      Inscription {
+        parents: vec![vec![1; 37]],
+        ..default()
+      }
+      .parents()
+      .is_empty()
+    );
   }
 
   #[test]
@@ -490,12 +596,14 @@ mod tests {
 
     parent[35] = 0;
 
-    assert!(!Inscription {
-      parents: vec![parent],
-      ..default()
-    }
-    .parents()
-    .is_empty());
+    assert!(
+      !Inscription {
+        parents: vec![parent],
+        ..default()
+      }
+      .parents()
+      .is_empty()
+    );
   }
 
   #[test]
@@ -504,12 +612,14 @@ mod tests {
 
     parent[34] = 0;
 
-    assert!(Inscription {
-      parents: vec![parent],
-      ..default()
-    }
-    .parents()
-    .is_empty());
+    assert!(
+      Inscription {
+        parents: vec![parent],
+        ..default()
+      }
+      .parents()
+      .is_empty()
+    );
   }
 
   #[test]
@@ -929,19 +1039,380 @@ mod tests {
       true,
     );
 
-    assert!(Inscription {
-      content_type: Some("text/plain".as_bytes().into()),
-      body: Some(b"{\xc3\x28}".as_slice().into()),
-      ..default()
-    }
-    .hidden());
+    assert!(
+      Inscription {
+        content_type: Some("text/plain".as_bytes().into()),
+        body: Some(b"{\xc3\x28}".as_slice().into()),
+        ..default()
+      }
+      .hidden()
+    );
 
-    assert!(Inscription {
-      content_type: Some("text/html".as_bytes().into()),
-      body: Some("hello".as_bytes().into()),
-      metaprotocol: Some(Vec::new()),
+    assert!(
+      Inscription {
+        content_type: Some("text/html".as_bytes().into()),
+        body: Some("hello".as_bytes().into()),
+        metaprotocol: Some(Vec::new()),
+        ..default()
+      }
+      .hidden()
+    );
+  }
+
+  #[test]
+  fn properties_cbor_without_properties() {
+    assert!(
+      Inscription {
+        properties: None,
+        ..default()
+      }
+      .properties_cbor()
+      .is_none()
+    );
+  }
+
+  #[test]
+  fn properties_cbor_uncompressed() {
+    let cbor = minicbor::to_vec(Properties {
+      attributes: Attributes {
+        title: Some("foo".into()),
+        ..default()
+      },
       ..default()
+    })
+    .unwrap();
+
+    assert_eq!(
+      Inscription {
+        properties: Some(cbor.clone()),
+        ..default()
+      }
+      .properties_cbor()
+      .unwrap()
+      .into_owned(),
+      cbor,
+    );
+  }
+
+  #[test]
+  fn properties_cbor_compressed() {
+    let cbor = minicbor::to_vec(Properties {
+      attributes: Attributes {
+        title: Some("foo".into()),
+        ..default()
+      },
+      ..default()
+    })
+    .unwrap();
+
+    let mut compressed = Vec::new();
+
+    CompressorWriter::new(&mut compressed, BROTLI_BUFFER_SIZE, 11, 22)
+      .write_all(&cbor)
+      .unwrap();
+
+    assert_eq!(
+      Inscription {
+        properties: Some(compressed),
+        property_encoding: Some(BROTLI.into()),
+        ..default()
+      }
+      .properties_cbor()
+      .unwrap()
+      .into_owned(),
+      cbor,
+    );
+  }
+
+  #[test]
+  fn properties_cbor_unknown_encoding() {
+    let cbor = minicbor::to_vec(Properties::default()).unwrap();
+
+    assert!(
+      Inscription {
+        properties: Some(cbor),
+        property_encoding: Some("foo".into()),
+        ..default()
+      }
+      .properties_cbor()
+      .is_none()
+    );
+  }
+
+  #[test]
+  fn properties_cbor_invalid_brotli() {
+    assert!(
+      Inscription {
+        properties: Some(vec![0, 1, 2, 3]),
+        property_encoding: Some(BROTLI.into()),
+        ..default()
+      }
+      .properties_cbor()
+      .is_none()
+    );
+  }
+
+  #[test]
+  fn properties_cbor_exceeds_limit() {
+    let cbor = vec![0u8; 4_000_001];
+
+    let mut compressed = Vec::new();
+
+    CompressorWriter::new(&mut compressed, BROTLI_BUFFER_SIZE, 11, 22)
+      .write_all(&cbor)
+      .unwrap();
+
+    assert!(
+      Inscription {
+        properties: Some(compressed),
+        property_encoding: Some(BROTLI.into()),
+        ..default()
+      }
+      .properties_cbor()
+      .is_none()
+    );
+  }
+
+  #[test]
+  fn new_compresses_properties() {
+    let mut file = tempfile::Builder::new().suffix(".txt").tempfile().unwrap();
+
+    write!(file, "foo").unwrap();
+
+    let properties = Properties {
+      attributes: Attributes {
+        title: Some("a]a]a]a]a]a]a]a]a]a]a]a]a]a]a]a]a]a]a]a]a]a]a]a]a]a]".into()),
+        ..default()
+      },
+      ..default()
+    };
+
+    let cbor = properties.to_inline_cbor().unwrap();
+
+    let inscription = Inscription::new(
+      Chain::Mainnet,
+      true,
+      None,
+      None,
+      None,
+      Vec::new(),
+      Some(file.path().to_path_buf()),
+      None,
+      properties.clone(),
+      None,
+    )
+    .unwrap();
+
+    assert!(inscription.properties.as_ref().unwrap().len() < cbor.len());
+    assert_eq!(inscription.property_encoding, Some(BROTLI.into()));
+    assert_eq!(inscription.properties(), properties);
+  }
+
+  #[test]
+  fn new_rejects_oversized_properties() {
+    let mut file = tempfile::Builder::new().suffix(".txt").tempfile().unwrap();
+
+    write!(file, "foo").unwrap();
+
+    let properties = Properties {
+      attributes: Attributes {
+        title: Some("x".repeat(4_000_001)),
+        ..default()
+      },
+      ..default()
+    };
+
+    assert!(
+      Inscription::new(
+        Chain::Mainnet,
+        true,
+        None,
+        None,
+        None,
+        Vec::new(),
+        Some(file.path().to_path_buf()),
+        None,
+        properties,
+        None,
+      )
+      .unwrap_err()
+      .to_string()
+      .contains("exceeds 4000000 byte limit")
+    );
+  }
+
+  #[test]
+  fn new_rejects_high_compression_ratio_properties() {
+    let mut file = tempfile::Builder::new().suffix(".txt").tempfile().unwrap();
+
+    write!(file, "foo").unwrap();
+
+    let properties = Properties {
+      attributes: Attributes {
+        title: Some("a".repeat(10_000)),
+        ..default()
+      },
+      ..default()
+    };
+
+    assert!(
+      Inscription::new(
+        Chain::Mainnet,
+        true,
+        None,
+        None,
+        None,
+        Vec::new(),
+        Some(file.path().to_path_buf()),
+        None,
+        properties,
+        None,
+      )
+      .unwrap_err()
+      .to_string()
+      .contains("compression over 30:1")
+    );
+  }
+
+  #[test]
+  fn encode_properties_selects_smallest_candidate() {
+    fn item(txid: Txid, index: u32) -> properties::Item {
+      properties::Item {
+        id: Some(InscriptionId { txid, index }),
+        attributes: Attributes::default(),
+        index: None,
+      }
     }
-    .hidden());
+
+    fn item_with_attributes(txid: Txid, index: u32, title: &str) -> properties::Item {
+      properties::Item {
+        id: Some(InscriptionId { txid, index }),
+        attributes: Attributes {
+          title: Some(title.into()),
+          ..default()
+        },
+        index: None,
+      }
+    }
+
+    let txid_a = inscription_id(0).txid;
+
+    // inline uncompressed: single item with non-zero index,
+    // packed adds overhead for separate index field and txid blob
+    {
+      let properties = Properties {
+        gallery: vec![item(txid_a, 5)],
+        ..default()
+      };
+
+      let (bytes, encoding) = Inscription::encode_properties(false, &properties).unwrap();
+      let bytes = bytes.unwrap();
+
+      assert!(encoding.is_none());
+      assert_eq!(bytes, properties.to_inline_cbor().unwrap());
+    }
+
+    // packed uncompressed: many items with index 0,
+    // packed saves per-item overhead
+    {
+      let properties = Properties {
+        gallery: (0..10)
+          .map(|i| {
+            let mut txid = [0u8; 32];
+            txid[0] = i;
+            item(Txid::from_byte_array(txid), 0)
+          })
+          .collect(),
+        ..default()
+      };
+
+      let (bytes, encoding) = Inscription::encode_properties(false, &properties).unwrap();
+      let bytes = bytes.unwrap();
+
+      assert!(encoding.is_none());
+      assert_eq!(bytes, properties.to_packed_cbor().unwrap());
+    }
+
+    // inline compressed: items with non-zero indices and a
+    // compressible title, packed CBOR is larger because each item
+    // carries a separate index field, compressed inline wins
+    {
+      let properties = Properties {
+        gallery: (0..2)
+          .map(|i: u8| {
+            let mut txid = [0u8; 32];
+            for (j, byte) in txid.iter_mut().enumerate() {
+              *byte = i.wrapping_mul(17).wrapping_add(j.try_into().unwrap());
+            }
+            item_with_attributes(
+              Txid::from_byte_array(txid),
+              (100 + i).into(),
+              &format!("title-{i:x}"),
+            )
+          })
+          .collect(),
+        ..default()
+      };
+
+      let (bytes, encoding) = Inscription::encode_properties(true, &properties).unwrap();
+      let bytes = bytes.unwrap();
+
+      assert!(encoding.is_some());
+
+      let inline = properties.to_inline_cbor().unwrap();
+      let packed = properties.to_packed_cbor().unwrap();
+      let (compressed_inline, _) = Inscription::compress_properties(inline).unwrap();
+      let (compressed_packed, _) = Inscription::compress_properties(packed).unwrap();
+
+      assert_eq!(bytes, compressed_inline);
+      assert!(compressed_inline.len() < compressed_packed.len());
+    }
+
+    // packed compressed: many items sharing a txid, the txid blob
+    // contains repeated 32-byte sequences that brotli back-references
+    {
+      let properties = Properties {
+        gallery: (0..20)
+          .map(|i| item_with_attributes(txid_a, i, &format!("title-{i:x}")))
+          .collect(),
+        ..default()
+      };
+
+      let (bytes, encoding) = Inscription::encode_properties(true, &properties).unwrap();
+      let bytes = bytes.unwrap();
+
+      assert!(encoding.is_some());
+
+      let inline = properties.to_inline_cbor().unwrap();
+      let packed = properties.to_packed_cbor().unwrap();
+      let (compressed_inline, _) = Inscription::compress_properties(inline).unwrap();
+      let (compressed_packed, _) = Inscription::compress_properties(packed).unwrap();
+
+      assert_eq!(bytes, compressed_packed);
+      assert!(compressed_packed.len() < compressed_inline.len());
+    }
+  }
+
+  #[test]
+  fn properties_cbor_exceeds_compression_ratio() {
+    let cbor = vec![0u8; 1001];
+
+    let mut compressed = Vec::new();
+
+    CompressorWriter::new(&mut compressed, BROTLI_BUFFER_SIZE, 11, 22)
+      .write_all(&cbor)
+      .unwrap();
+
+    assert!(compressed.len() * MAX_PROPERTIES_COMPRESSION_RATIO < cbor.len());
+
+    assert!(
+      Inscription {
+        properties: Some(compressed),
+        property_encoding: Some(BROTLI.into()),
+        ..default()
+      }
+      .properties_cbor()
+      .is_none()
+    );
   }
 }

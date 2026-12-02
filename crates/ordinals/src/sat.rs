@@ -1,4 +1,4 @@
-use {super::*, std::num::ParseFloatError};
+use super::*;
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Display, Ord, PartialOrd, Deserialize, Serialize)]
 #[serde(transparent)]
@@ -19,6 +19,32 @@ impl Sat {
   pub fn height(self) -> Height {
     self.epoch().starting_height()
       + u32::try_from(self.epoch_position() / self.epoch().subsidy()).unwrap()
+  }
+
+  pub fn luck(self, block: Header) -> Option<u8> {
+    fn leading_zeros(hash: BlockHash) -> Option<u8> {
+      let mut zeros = 0;
+
+      for byte in hash.to_byte_array().into_iter().rev() {
+        zeros += byte.leading_zeros();
+
+        if byte != 0 {
+          break;
+        }
+      }
+
+      zeros.try_into().ok()
+    }
+
+    if self.common() {
+      return None;
+    }
+
+    let target = BlockHash::from_raw_hash(Hash::from_byte_array(block.target().to_le_bytes()));
+
+    let hash = block.block_hash();
+
+    leading_zeros(hash)?.checked_sub(leading_zeros(target)?)
   }
 
   pub fn cycle(self) -> u32 {
@@ -78,17 +104,17 @@ impl Sat {
     // The block rewards for epochs 0 through 9 are all multiples
     // of 9765625 (the epoch 9 reward), so any sat from epoch 9 or
     // earlier that isn't divisible by 9765625 is definitely common.
-    if self < Epoch(10).starting_sat() && self.0 % Epoch(9).subsidy() != 0 {
+    if self < Epoch(10).starting_sat() && !self.0.is_multiple_of(Epoch(9).subsidy()) {
       return true;
     }
 
     // Fall back to the full calculation.
     let epoch = self.epoch();
-    (self.0 - epoch.starting_sat().0) % epoch.subsidy() != 0
+    !(self.0 - epoch.starting_sat().0).is_multiple_of(epoch.subsidy())
   }
 
   pub fn coin(self) -> bool {
-    self.n() % COIN_VALUE == 0
+    self.n().is_multiple_of(COIN_VALUE)
   }
 
   pub fn name(self) -> String {
@@ -194,7 +220,7 @@ impl Sat {
     // will increment by 336 every halving.
     let relationship = period_offset + SUBSIDY_HALVING_INTERVAL * CYCLE_EPOCHS - epoch_offset;
 
-    if relationship % HALVING_INCREMENT != 0 {
+    if !relationship.is_multiple_of(HALVING_INCREMENT) {
       return Err(ErrorKind::EpochPeriodMismatch.error(degree));
     }
 
@@ -840,6 +866,13 @@ mod tests {
     assert!(Charm::Palindrome.is_set(Sat(0).charms()));
     assert!(!Charm::Palindrome.is_set(Sat(10).charms()));
     assert!(Charm::Palindrome.is_set(Sat(11).charms()));
+  }
+
+  #[test]
+  fn luck() {
+    let genesis = bitcoin::constants::genesis_block(Network::Bitcoin).header;
+    assert_eq!(Sat(0).luck(genesis), Some(11));
+    assert_eq!(Sat(1).luck(genesis), None);
   }
 
   #[test]

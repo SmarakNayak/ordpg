@@ -1,16 +1,18 @@
-#![allow(clippy::too_many_arguments)]
+#![allow(clippy::too_many_arguments, mismatched_lifetime_syntaxes)]
 
 use {
   api::Api,
   base64::Engine,
   bitcoin::{
+    Amount, Block, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid,
+    WPubkeyHash, Witness, Wtxid,
     address::{Address, NetworkUnchecked},
     amount::SignedAmount,
     bip32::{ChildNumber, DerivationPath, Xpriv},
     block::Header,
     blockdata::{script, transaction::Version},
-    consensus::encode::{deserialize, serialize},
     consensus::Decodable,
+    consensus::encode::{deserialize, serialize},
     hash_types::{BlockHash, TxMerkleNode},
     hashes::Hash,
     key::{Keypair, Secp256k1, TapTweak, XOnlyPublicKey},
@@ -21,8 +23,6 @@ use {
     script::Instruction,
     secp256k1::{self, rand},
     sighash::{self, SighashCache, TapSighashType},
-    Amount, Block, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid,
-    WPubkeyHash, Witness, Wtxid,
   },
   bitcoincore_rpc::json::{
     Bip125Replaceable, CreateRawTransactionInput, EstimateMode, FeeRatePercentiles,
@@ -47,7 +47,6 @@ use {
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     thread,
-    time::Duration,
   },
   tempfile::TempDir,
   wallet::Wallet,
@@ -141,19 +140,6 @@ impl Builder {
     let port = rpc_server.address().port();
 
     thread::spawn(|| rpc_server.wait());
-
-    for i in 0.. {
-      match reqwest::blocking::get(format!("http://127.0.0.1:{port}/")) {
-        Ok(_) => break,
-        Err(err) => {
-          if i == 400 {
-            panic!("mock bitcoind server failed to start: {err}");
-          }
-        }
-      }
-
-      thread::sleep(Duration::from_millis(25));
-    }
 
     let tempdir = TempDir::new().unwrap();
 
@@ -372,7 +358,6 @@ impl Handle {
       Network::Signet => Network::Signet.to_string(),
       Network::Testnet4 => Network::Testnet4.to_string(),
       Network::Testnet => Network::Testnet.to_string(),
-      _ => panic!(),
     }
   }
 

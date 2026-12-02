@@ -167,25 +167,27 @@ impl Updater<'_> {
 
     let client = index.settings.bitcoin_rpc_client(None)?;
 
-    thread::spawn(move || loop {
-      if let Some(height_limit) = height_limit {
-        if height >= height_limit {
+    thread::spawn(move || {
+      loop {
+        if let Some(height_limit) = height_limit
+          && height >= height_limit
+        {
           break;
         }
-      }
 
-      match Self::get_block_with_retries(&client, height, first_index_height) {
-        Ok(Some(block)) => {
-          if let Err(err) = tx.send(block.into()) {
-            log::info!("Block receiver disconnected: {err}");
+        match Self::get_block_with_retries(&client, height, first_index_height) {
+          Ok(Some(block)) => {
+            if let Err(err) = tx.send(block.into()) {
+              log::info!("Block receiver disconnected: {err}");
+              break;
+            }
+            height += 1;
+          }
+          Ok(None) => break,
+          Err(err) => {
+            log::error!("failed to fetch block {height}: {err}");
             break;
           }
-          height += 1;
-        }
-        Ok(None) => break,
-        Err(err) => {
-          log::error!("failed to fetch block {height}: {err}");
-          break;
         }
       }
     });
@@ -256,12 +258,10 @@ impl Updater<'_> {
     // else runs a request, we keep this to 12.
     let parallel_requests: usize = index.settings.bitcoin_rpc_limit().try_into().unwrap();
 
+    let runtime = index.settings.runtime()?;
+
     thread::spawn(move || {
-      let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-      rt.block_on(async move {
+      runtime.block_on(async move {
         loop {
           let Some(outpoint) = outpoint_receiver.recv().await else {
             log::debug!("Outpoint channel closed");
@@ -421,11 +421,16 @@ impl Updater<'_> {
     statistic_to_count: &mut Table<'wtx, u64, u64>,
     sat_ranges_written: &mut u64,
     outputs_in_block: &mut u64,
-  ) -> Result<(), Error> {
+  ) -> Result {
+    let mut collection_to_latest_child =
+      wtx.open_table(COLLECTION_SEQUENCE_NUMBER_TO_LATEST_CHILD_SEQUENCE_NUMBER)?;
+    let mut gallery_sequence_numbers = wtx.open_table(GALLERY_SEQUENCE_NUMBERS)?;
     let mut height_to_last_sequence_number = wtx.open_table(HEIGHT_TO_LAST_SEQUENCE_NUMBER)?;
     let mut home_inscriptions = wtx.open_table(HOME_INSCRIPTIONS)?;
     let mut inscription_number_to_sequence_number =
       wtx.open_table(INSCRIPTION_NUMBER_TO_SEQUENCE_NUMBER)?;
+    let mut latest_child_to_collection =
+      wtx.open_multimap_table(LATEST_CHILD_SEQUENCE_NUMBER_TO_COLLECTION_SEQUENCE_NUMBER)?;
     let mut outpoint_to_utxo_entry = wtx.open_table(OUTPOINT_TO_UTXO_ENTRY)?;
     let mut sat_to_satpoint = wtx.open_table(SAT_TO_SATPOINT)?;
     let mut sat_to_sequence_number = wtx.open_multimap_table(SAT_TO_SEQUENCE_NUMBER)?;
@@ -514,13 +519,16 @@ impl Updater<'_> {
 
     let mut inscription_updater = InscriptionUpdater {
       blessed_inscription_count,
+      collection_to_latest_child: &mut collection_to_latest_child,
       cursed_inscription_count,
       flotsam: Vec::new(),
+      gallery_sequence_numbers: &mut gallery_sequence_numbers,
       height: self.height,
       home_inscription_count,
       home_inscriptions: &mut home_inscriptions,
       id_to_sequence_number: inscription_id_to_sequence_number,
       inscription_number_to_sequence_number: &mut inscription_number_to_sequence_number,
+      latest_child_to_collection: &mut latest_child_to_collection,
       lost_sats,
       next_sequence_number,
       reward: Height(self.height).subsidy(),
@@ -683,8 +691,8 @@ impl Updater<'_> {
         .entry(OutPoint::null())
         .or_insert(UtxoEntryBuf::empty(self.index));
 
-      for chunk in lost_sat_ranges.chunks_exact(11) {
-        let (start, end) = SatRange::load(chunk.try_into().unwrap());
+      for chunk in lost_sat_ranges.as_chunks::<11>().0 {
+        let (start, end) = SatRange::load(*chunk);
         if !Sat(start).common() {
           sat_to_satpoint.insert(
             &start,
@@ -759,7 +767,7 @@ impl Updater<'_> {
     let mut pending_input_sat_range = None;
     let mut input_sat_ranges_iter = input_sat_ranges
       .iter()
-      .flat_map(|slice| slice.chunks_exact(11));
+      .flat_map(|slice| slice.as_chunks::<11>().0);
 
     // Preallocate our temporary array, sized to hold the combined
     // sat ranges from our inputs.  We'll never need more than that
@@ -781,11 +789,9 @@ impl Updater<'_> {
       while remaining > 0 {
         let range = pending_input_sat_range.take().unwrap_or_else(|| {
           SatRange::load(
-            input_sat_ranges_iter
+            *input_sat_ranges_iter
               .next()
-              .expect("insufficient inputs for transaction outputs")
-              .try_into()
-              .unwrap(),
+              .expect("insufficient inputs for transaction outputs"),
           )
         });
 
@@ -851,10 +857,10 @@ impl Updater<'_> {
       let mut sequence_number_to_satpoint = wtx.open_table(SEQUENCE_NUMBER_TO_SATPOINT)?;
 
       for (outpoint, mut utxo_entry) in utxo_cache {
-        if Index::is_special_outpoint(outpoint) {
-          if let Some(old_entry) = outpoint_to_utxo_entry.get(&outpoint.store())? {
-            utxo_entry = UtxoEntryBuf::merged(old_entry.value(), &utxo_entry, self.index);
-          }
+        if Index::is_special_outpoint(outpoint)
+          && let Some(old_entry) = outpoint_to_utxo_entry.get(&outpoint.store())?
+        {
+          utxo_entry = UtxoEntryBuf::merged(old_entry.value(), &utxo_entry, self.index);
         }
 
         outpoint_to_utxo_entry.insert(&outpoint.store(), utxo_entry.as_ref())?;

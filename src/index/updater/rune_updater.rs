@@ -26,18 +26,18 @@ impl RuneUpdater<'_, '_, '_> {
     let mut allocated: Vec<HashMap<RuneId, Lot>> = vec![HashMap::new(); tx.output.len()];
 
     if let Some(artifact) = &artifact {
-      if let Some(id) = artifact.mint() {
-        if let Some(amount) = self.mint(id)? {
-          *unallocated.entry(id).or_default() += amount;
+      if let Some(id) = artifact.mint()
+        && let Some(amount) = self.mint(id)?
+      {
+        *unallocated.entry(id).or_default() += amount;
 
-          if let Some(sender) = self.event_sender {
-            sender.blocking_send(Event::RuneMinted {
-              block_height: self.height,
-              txid,
-              rune_id: id,
-              amount: amount.n(),
-            })?;
-          }
+        if let Some(sender) = self.event_sender {
+          sender.blocking_send(Event::RuneMinted {
+            block_height: self.height,
+            txid,
+            rune_id: id,
+            amount: amount.n(),
+          })?;
         }
       }
 
@@ -426,8 +426,7 @@ impl RuneUpdater<'_, '_, '_> {
 
         let Some(tx_info) = self
           .client
-          .get_raw_transaction_info(&input.previous_output.txid, None)
-          .into_option()?
+          .get_raw_transaction_info_ext(input.previous_output.txid)?
         else {
           panic!(
             "can't get input transaction: {}",
@@ -435,9 +434,8 @@ impl RuneUpdater<'_, '_, '_> {
           );
         };
 
-        let taproot = tx_info.vout[input.previous_output.vout.into_usize()]
-          .script_pub_key
-          .script()?
+        let taproot = tx_info.hex.output[input.previous_output.vout.into_usize()]
+          .script_pubkey
           .is_p2tr();
 
         if !taproot {

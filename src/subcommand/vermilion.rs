@@ -973,7 +973,7 @@ impl Vermilion {
     Ok(None)
   }
 
-  pub(crate) fn run_vermilion_server(self, settings: Settings, handle: axum_server::Handle) -> JoinHandle<()> {
+  pub(crate) fn run_vermilion_server(self, settings: Settings, handle: axum_server::Handle<SocketAddr>) -> JoinHandle<()> {
     let verm_server_thread = thread::spawn(move ||{
       let rt = Runtime::new().unwrap();
       rt.block_on(async move {
@@ -1113,10 +1113,12 @@ impl Vermilion {
     return verm_server_thread;
   }
 
-  pub(crate) fn run_ordinals_server(self, settings: Settings, index: Arc<Index>, handle: Handle) -> JoinHandle<()> {
+  pub(crate) fn run_ordinals_server(self, settings: Settings, index: Arc<Index>, handle: Handle<SocketAddr>) -> JoinHandle<()> {
     //1. Ordinals Server
     let server = server::Server {
+      accept_offers: false,
       address: self.address,
+      batch_limit: None,
       acme_domain: self.acme_domain,
       http_port: self.http_port,
       https_port: self.https_port,
@@ -1133,7 +1135,7 @@ impl Vermilion {
       polling_interval: self.polling_interval,
     };
     let server_thread = thread::spawn(move || {
-      let server_result = server.run(settings, index, handle);
+      let server_result = server.run(settings, index, handle, None);
       match server_result {
         Ok(_) => {
           println!("Ordinals server stopped");
@@ -2939,8 +2941,9 @@ impl Vermilion {
       None => None
     };
     let t3 = Instant::now();
-    let gallery_metadata = inscription.gallery()
+    let gallery_metadata = inscription.properties().gallery
       .iter()
+      .filter_map(|item| item.id)
       .map(|gallery_item_id| GalleryMetadata {
         gallery_id: inscription_id.to_string(),
         inscription_id: gallery_item_id.to_string(),
@@ -4423,7 +4426,7 @@ impl Vermilion {
 
   async fn random_inscription(State(server_config): State<ApiServerConfig>) -> Result<Json<FullMetadata>, ApiError> {
     let mut rng = rand::rngs::StdRng::from_entropy();
-    let random_float = rng.gen::<f64>();
+    let random_float = rng.r#gen::<f64>();
     let (inscription_number, _band) = Self::get_random_inscription(server_config.deadpool, random_float).await
       .map_err(|error| {
         log::warn!("Error getting /random_inscription: {}", error);
@@ -5700,7 +5703,7 @@ impl Vermilion {
     let mut rng = rand::rngs::StdRng::from_entropy();
     let mut random_floats = Vec::new();
     while random_floats.len() < n as usize {
-      let random_float = rng.gen::<f64>();
+      let random_float = rng.r#gen::<f64>();
       let mut already_seen = false;
       for band in bands.iter() {
         if random_float >= band.0 && random_float < band.1 {
@@ -5831,7 +5834,7 @@ async fn get_trending_feed_items(pool: deadpool, n: u32, mut already_seen_bands:
     }
 
     let total_length: f64 = available_bands.iter().map(|r| r.1 - r.0).sum();
-    let mut target = rng.gen::<f64>() * total_length;
+    let mut target = rng.r#gen::<f64>() * total_length;
     let mut selected_float = 0.0;
 
     for range in &available_bands {
@@ -5919,7 +5922,7 @@ async fn get_trending_feed_items(pool: deadpool, n: u32, mut already_seen_bands:
     let mut rng = rand::rngs::StdRng::from_entropy();
     let mut random_floats = Vec::new();
     while random_floats.len() < n as usize {
-      let random_float = rng.gen::<f64>();
+      let random_float = rng.r#gen::<f64>();
       let mut already_seen = false;
       for band in already_seen_bands.iter() {
         if random_float >= band.0 && random_float < band.1 {
