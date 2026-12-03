@@ -1940,11 +1940,8 @@ impl Vermilion {
       };
       transfer_vec.push(transfer);
     }
-    // bulk_insert_addresses keeps the last row per inscription, so order by
-    // position in the block (ord returns transfers in key order, not tx order).
     let mut address_vec = transfer_vec.clone();
     address_vec.extend(untracked_rows);
-    address_vec.sort_by_key(|transfer| transfer.tx_offset);
     let t5 = Instant::now();
     Self::bulk_insert_transfers(&deadpool_tx, transfer_vec).await
       .map_err(|err| anyhow::anyhow!("Failed to insert transfers for block {}: {}", block_number, err))?;
@@ -3982,10 +3979,17 @@ impl Vermilion {
     Ok(())
   }
 
-  pub(crate) async fn bulk_insert_addresses(tx: &deadpool_postgres::Transaction<'_>, mut transfer_vec: Vec<Transfer>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    //ON CONFLICT DO UPDATE command cannot affect row a second time, so we reverse & dedup (effectively keeping the last transfer in block)
-    transfer_vec.reverse();
-    transfer_vec.dedup_by(|a, b| a.id == b.id);
+  /// One row per inscription: its last move in the block. ord returns a block's transfers
+  /// in key order, not tx order, so sort by position in the block before picking.
+  fn latest_address_rows(mut rows: Vec<Transfer>) -> Vec<Transfer> {
+    rows.sort_by_key(|row| row.tx_offset);
+    let mut seen = std::collections::HashSet::new();
+    rows.into_iter().rev().filter(|row| seen.insert(row.id.clone())).collect()
+  }
+
+  pub(crate) async fn bulk_insert_addresses(tx: &deadpool_postgres::Transaction<'_>, transfer_vec: Vec<Transfer>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    //ON CONFLICT DO UPDATE command cannot affect row a second time, so keep one row per inscription
+    let transfer_vec = Self::latest_address_rows(transfer_vec);
     tx.simple_query("CREATE TEMP TABLE inserts_addresses ON COMMIT DROP AS TABLE addresses WITH NO DATA").await?;
     let copy_stm = r#"COPY inserts_addresses (
       id,
@@ -9107,6 +9111,21 @@ mod tests {
     }
 
     assert!(!Vermilion::untracks_brc20(Brc20::None, id, satpoint(first_transfer)), "not brc20");
+  }
+
+  #[test]
+  fn latest_address_rows_keeps_last_move_per_inscription() {
+    let txid = Txid::from_byte_array([3; 32]);
+    let a = InscriptionId { txid: Txid::from_byte_array([1; 32]), index: 0 };
+    let b = InscriptionId { txid: Txid::from_byte_array([2; 32]), index: 0 };
+    let row = |id, tx_offset| Vermilion::untracked_address_row(id, 1, 0, tx_offset, satpoint(txid));
+
+    // key order groups by inscription; a's moves are interleaved with b's in the block
+    let rows = Vermilion::latest_address_rows(vec![row(a, 9), row(a, 2), row(b, 5)]);
+
+    let mut picked = rows.iter().map(|r| (r.id.clone(), r.tx_offset)).collect::<Vec<_>>();
+    picked.sort();
+    assert_eq!(picked, vec![(a.to_string(), 9), (b.to_string(), 5)]);
   }
 
   #[test]
