@@ -1,4 +1,5 @@
 use super::*;
+use crate::index::{Brc20, entry::InscriptionEntry};
 use axum_server::Handle;
 use rune_indexer::process_runes;
 use rune_indexer::initialize_runes_tables;
@@ -86,8 +87,8 @@ mod social;
 mod social_api;
 mod api;
 
-/// `addresses.address` for BRC-20 inscriptions once they've made their first
-/// transfer (the second transfer counting genesis); see `process_transfers`.
+/// `addresses.address` for BRC-20 inscriptions once they are spent, i.e. on any
+/// transfer after their first (the second counting genesis); see `Brc20`.
 pub(crate) const BRC20_UNTRACKED_ADDRESS: &str = "brc20_untracked_after_second_transfer";
 
 #[derive(Debug, Parser, Clone)]
@@ -1648,26 +1649,63 @@ impl Vermilion {
     Ok(())
   }
 
-  /// The `addresses` row for a transfer. BRC-20 inscriptions are dead after
-  /// their first transfer and ord stops reporting their later moves (see
-  /// `Inscription::brc20`), so their owner from then on is unknown: the
-  /// transfer row keeps the real recipient for history, while the addresses row
-  /// gets a sentinel so it drops out of wallet views instead of showing a stale
-  /// owner. Burns stay marked as burned.
-  fn address_row(transfer: &Transfer, brc20: bool) -> Transfer {
-    let mut row = transfer.clone();
-    if brc20 && !transfer.is_genesis && transfer.address != "burned" {
-      row.address = BRC20_UNTRACKED_ADDRESS.to_string();
+  /// Whether a transfer reported by ord is the one that spends a BRC-20
+  /// inscription. ord records a BRC-20's genesis, its first transfer, and then
+  /// exactly one more transfer to mark it untracked (see `Brc20`). Genesis has
+  /// a null old satpoint and the first transfer spends an output of the reveal
+  /// transaction, so anything else is the untracking transfer.
+  fn untracks_brc20(brc20: Brc20, inscription_id: InscriptionId, old_satpoint: SatPoint) -> bool {
+    brc20 != Brc20::None
+      && !old_satpoint.outpoint.is_null()
+      && old_satpoint.outpoint.txid != inscription_id.txid
+  }
+
+  /// The `addresses` row for an untracked BRC-20: its owner from here on is
+  /// unknown, so it gets a sentinel address and drops out of wallet views. No
+  /// transfers row is written and no transaction is fetched for it.
+  fn untracked_address_row(inscription_id: InscriptionId, block_number: u32, block_timestamp: i64, tx_offset: u32, satpoint: SatPoint) -> Transfer {
+    Transfer {
+      id: inscription_id.to_string(),
+      block_number: block_number.into(),
+      block_timestamp,
+      satpoint: satpoint.to_string(),
+      tx_offset: tx_offset.into(),
+      transaction: satpoint.outpoint.txid.to_string(),
+      vout: satpoint.outpoint.vout as i32,
+      offset: satpoint.offset as i64,
+      address: BRC20_UNTRACKED_ADDRESS.to_string(),
+      previous_address: String::new(),
+      price: 0,
+      tx_fee: 0,
+      tx_size: 0,
+      is_genesis: false,
+      burn_metadata: None,
     }
-    row
   }
 
   async fn process_transfers(index: Arc<Index>, deadpool_tx: &deadpool_postgres::Transaction<'_>, settings: Settings, fetcher: &Fetcher, block_number: u32) -> anyhow::Result<()> {
     let t1 = Instant::now();
-    let transfers = index.get_transfers_by_block_height(block_number)
+    let all_transfers = index.get_transfers_by_block_height(block_number)
       .with_context(|| format!("Failed to get transfers for block {}", block_number))?;
+    let block_timestamp = index.block_time(Height(block_number))?.timestamp().timestamp_millis();
 
-    if transfers.len() == 0 {
+    // Split off BRC-20 untracking transfers: they only update addresses.
+    let mut entries: HashMap<u32, InscriptionEntry> = HashMap::new();
+    let mut untracked_rows = Vec::new();
+    let mut transfers = Vec::new();
+    for transfer in all_transfers {
+      let (sequence_number, tx_offset, old_satpoint, satpoint) = transfer;
+      let entry = index.get_inscription_entry_by_sequence_number(sequence_number)?
+        .ok_or(anyhow::anyhow!("No inscription entry found for sequence number {} in block {} (likely due to reorg)", sequence_number, block_number))?;
+      if Self::untracks_brc20(entry.brc20, entry.id, old_satpoint) {
+        untracked_rows.push(Self::untracked_address_row(entry.id, block_number, block_timestamp, tx_offset, satpoint));
+      } else {
+        transfers.push(transfer);
+        entries.insert(sequence_number, entry);
+      }
+    }
+
+    if transfers.is_empty() && untracked_rows.is_empty() {
       log::debug!("No transfers found for block height: {:?}, skipping", block_number);
       Self::bulk_insert_inscription_blockstats(&deadpool_tx, block_number as i64).await
         .map_err(|err| anyhow::anyhow!("Failed to insert inscription blockstats for block {}: {}", block_number, err))?;
@@ -1684,7 +1722,7 @@ impl Vermilion {
     tx_id_list.retain(|x| *x != Hash::all_zeros());
     let tx_id_list: Vec<Txid> = tx_id_list.into_iter().unique().collect();
 
-    let txs = match fetcher.get_transactions(tx_id_list.clone()).await {
+    let txs = if tx_id_list.is_empty() { Vec::new() } else { match fetcher.get_transactions(tx_id_list.clone()).await {
       Ok(txs) => {
         txs.into_iter().map(|tx| Some(tx)).collect::<Vec<_>>()
       }
@@ -1710,7 +1748,7 @@ impl Vermilion {
           anyhow::bail!("Unknown error getting transfer transactions for block height: {:?} - {:?}", block_number, e);
         }
       }
-    };
+    }};
 
     let mut tx_map: HashMap<Txid, Transaction> = HashMap::new();
     for tx in txs {
@@ -1880,17 +1918,13 @@ impl Vermilion {
     }
 
     let t4 = Instant::now();
-    let block_time = index.block_time(Height(block_number))?;
     let mut transfer_vec = Vec::new();
-    let mut address_vec = Vec::new();
     for (sequence_number, tx_offset, point, address, prev_address, price, tx_fee, tx_size, burn_metadata) in seq_point_transfer_details {
-      let entry = index.get_inscription_entry_by_sequence_number(sequence_number)?
-        .ok_or(anyhow::anyhow!("No inscription entry found for sequence number {} in block {} (likely due to reorg)", sequence_number, block_number))?;
-      let id = entry.id;
+      let id = entries[&sequence_number].id;
       let transfer = Transfer {
         id: id.to_string(),
         block_number: block_number.try_into().unwrap(),
-        block_timestamp: block_time.timestamp().timestamp_millis(),
+        block_timestamp,
         satpoint: point.to_string(),
         tx_offset: tx_offset as i64,
         transaction: point.outpoint.txid.to_string(),
@@ -1904,9 +1938,13 @@ impl Vermilion {
         is_genesis: point.outpoint.txid == id.txid,
         burn_metadata: burn_metadata,
       };
-      address_vec.push(Self::address_row(&transfer, entry.brc20));
       transfer_vec.push(transfer);
     }
+    // bulk_insert_addresses keeps the last row per inscription, so order by
+    // position in the block (ord returns transfers in key order, not tx order).
+    let mut address_vec = transfer_vec.clone();
+    address_vec.extend(untracked_rows);
+    address_vec.sort_by_key(|transfer| transfer.tx_offset);
     let t5 = Instant::now();
     Self::bulk_insert_transfers(&deadpool_tx, transfer_vec).await
       .map_err(|err| anyhow::anyhow!("Failed to insert transfers for block {}: {}", block_number, err))?;
@@ -9045,41 +9083,43 @@ let full_query = Self::create_inscription_query_string(base_query, params);
 mod tests {
   use super::*;
 
-  fn transfer(address: &str, is_genesis: bool) -> Transfer {
-    Transfer {
-      id: "0000000000000000000000000000000000000000000000000000000000000000i0".into(),
-      block_number: 1,
-      block_timestamp: 0,
-      satpoint: String::new(),
-      tx_offset: 0,
-      transaction: String::new(),
-      vout: 0,
+  fn satpoint(txid: Txid) -> SatPoint {
+    SatPoint {
+      outpoint: OutPoint { txid, vout: 0 },
       offset: 0,
-      address: address.into(),
-      previous_address: "sender".into(),
-      price: 0,
-      tx_fee: 0,
-      tx_size: 0,
-      is_genesis,
-      burn_metadata: None,
     }
   }
 
   #[test]
-  fn address_row() {
-    #[track_caller]
-    fn case(address: &str, is_genesis: bool, brc20: bool, expected: &str) {
-      let transfer = transfer(address, is_genesis);
-      let row = Vermilion::address_row(&transfer, brc20);
-      assert_eq!(row.address, expected);
-      assert_eq!(transfer.address, address, "transfer row keeps the real recipient");
-      assert_eq!(row.previous_address, transfer.previous_address);
+  fn untracks_brc20() {
+    let reveal = Txid::from_byte_array([1; 32]);
+    let first_transfer = Txid::from_byte_array([2; 32]);
+    let id = InscriptionId { txid: reveal, index: 0 };
+    let genesis = SatPoint {
+      outpoint: OutPoint::null(),
+      offset: 0,
+    };
+
+    for brc20 in [Brc20::Tracked, Brc20::Untracked] {
+      assert!(!Vermilion::untracks_brc20(brc20, id, genesis), "genesis");
+      assert!(!Vermilion::untracks_brc20(brc20, id, satpoint(reveal)), "first transfer");
+      assert!(Vermilion::untracks_brc20(brc20, id, satpoint(first_transfer)), "untracking transfer");
     }
 
-    case("bc1qowner", true, true, "bc1qowner");
-    case("bc1qrecipient", false, true, BRC20_UNTRACKED_ADDRESS);
-    case("burned", false, true, "burned");
-    case("bc1qrecipient", false, false, "bc1qrecipient");
-    case("bc1qowner", true, false, "bc1qowner");
+    assert!(!Vermilion::untracks_brc20(Brc20::None, id, satpoint(first_transfer)), "not brc20");
+  }
+
+  #[test]
+  fn untracked_address_row() {
+    let txid = Txid::from_byte_array([3; 32]);
+    let id = InscriptionId { txid: Txid::from_byte_array([1; 32]), index: 0 };
+    let row = Vermilion::untracked_address_row(id, 900_000, 1_700_000_000_000, 7, satpoint(txid));
+
+    assert_eq!(row.id, id.to_string());
+    assert_eq!(row.address, BRC20_UNTRACKED_ADDRESS);
+    assert_eq!(row.block_number, 900_000);
+    assert_eq!(row.tx_offset, 7);
+    assert_eq!(row.transaction, txid.to_string());
+    assert!(!row.is_genesis);
   }
 }

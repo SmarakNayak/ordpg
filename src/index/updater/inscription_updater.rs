@@ -36,8 +36,8 @@ enum Origin {
   Old {
     sequence_number: u32,
     old_satpoint: SatPoint,
-    /// False for BRC-20 inscriptions after their first transfer, which are
-    /// left out of HEIGHT_TO_TRANSFERS. See `Inscription::brc20`.
+    /// False once a BRC-20 inscription is untracked: its transfers are left
+    /// out of HEIGHT_TO_TRANSFERS. See `Brc20`.
     record_transfer: bool,
   },
 }
@@ -122,10 +122,28 @@ impl InscriptionUpdater<'_, '_> {
 
         let inscription_id = entry.id;
 
-        // An inscription that has never moved still sits in an output of its
-        // reveal transaction, so this is its first transfer exactly when the
-        // input being spent comes from that transaction.
-        let record_transfer = !entry.brc20 || old_satpoint.outpoint.txid == inscription_id.txid;
+        let record_transfer = match entry.brc20 {
+          Brc20::None => true,
+          // An inscription that has never moved still sits in an output of its
+          // reveal transaction, so this is its first transfer exactly when the
+          // input being spent comes from that transaction. Any other transfer
+          // spends it: record that one so the indexer can mark it untracked,
+          // and skip the rest.
+          Brc20::Tracked => {
+            if old_satpoint.outpoint.txid != inscription_id.txid {
+              self.sequence_number_to_entry.insert(
+                sequence_number,
+                &InscriptionEntry {
+                  brc20: Brc20::Untracked,
+                  ..entry
+                }
+                .store(),
+              )?;
+            }
+            true
+          }
+          Brc20::Untracked => false,
+        };
 
         let offset = total_input_value + old_satpoint_offset;
         floating_inscriptions.push(Flotsam {
@@ -572,7 +590,7 @@ impl InscriptionUpdater<'_, '_> {
         self.sequence_number_to_entry.insert(
           sequence_number,
           &InscriptionEntry {
-            brc20,
+            brc20: if brc20 { Brc20::Tracked } else { Brc20::None },
             charms,
             fee,
             height: self.height,

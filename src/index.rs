@@ -38,7 +38,7 @@ use {
   },
 };
 
-pub use self::entry::RuneEntry;
+pub use self::entry::{Brc20, RuneEntry};
 
 pub(crate) mod entry;
 pub mod event;
@@ -4935,7 +4935,7 @@ mod tests {
   }
 
   #[test]
-  fn brc20_transfers_after_the_first_are_not_recorded() {
+  fn brc20_records_genesis_first_transfer_and_untracking_transfer() {
     for context in Context::configurations() {
       context.mine_blocks(1);
 
@@ -4955,18 +4955,25 @@ mod tests {
       let brc20 = InscriptionId { txid, index: 0 };
       context.mine_blocks(1);
 
-      assert!(
+      let state = |context: &Context| {
         context
           .index
           .get_inscription_entry(brc20)
           .unwrap()
           .unwrap()
           .brc20
-      );
+      };
+
+      assert_eq!(state(&context), Brc20::Tracked);
       assert_eq!(transferred_sequence_numbers(&context, 2), [0], "genesis");
 
       let mut height = 2;
-      for expected in [vec![0], vec![], vec![]] {
+      for (expected, expected_state) in [
+        (vec![0], Brc20::Tracked),   // first transfer
+        (vec![0], Brc20::Untracked), // untracking transfer
+        (vec![], Brc20::Untracked),
+        (vec![], Brc20::Untracked),
+      ] {
         let txid = context.core.broadcast_tx(TransactionTemplate {
           inputs: &[(height as usize, 1, 0, Default::default())],
           ..default()
@@ -4975,6 +4982,7 @@ mod tests {
         height += 1;
 
         assert_eq!(transferred_sequence_numbers(&context, height), expected);
+        assert_eq!(state(&context), expected_state);
 
         // location tracking is unaffected by pruning
         assert_eq!(
@@ -5005,13 +5013,14 @@ mod tests {
       let id = InscriptionId { txid, index: 0 };
       context.mine_blocks(1);
 
-      assert!(
-        !context
+      assert_eq!(
+        context
           .index
           .get_inscription_entry(id)
           .unwrap()
           .unwrap()
-          .brc20
+          .brc20,
+        Brc20::None
       );
 
       for height in 2..5 {
@@ -5057,8 +5066,9 @@ mod tests {
       context.mine_blocks(1);
       assert_eq!(transferred_sequence_numbers(&context, 3), [0, 1]);
 
-      // Both inscriptions move together; only the non-BRC-20 one is recorded.
-      for height in 3..5 {
+      // Both inscriptions move together: the BRC-20 is recorded once more as
+      // its untracking transfer, then only the non-BRC-20 one is recorded.
+      for (height, expected) in [(3, vec![0, 1]), (4, vec![1]), (5, vec![1])] {
         context.core.broadcast_tx(TransactionTemplate {
           inputs: &[(height, 1, 0, Default::default())],
           ..default()
@@ -5066,7 +5076,7 @@ mod tests {
         context.mine_blocks(1);
         assert_eq!(
           transferred_sequence_numbers(&context, height as u32 + 1),
-          [1]
+          expected
         );
       }
     }
