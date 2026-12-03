@@ -86,6 +86,10 @@ mod social;
 mod social_api;
 mod api;
 
+/// `addresses.address` for BRC-20 inscriptions once they've made their first
+/// transfer (the second transfer counting genesis); see `process_transfers`.
+pub(crate) const BRC20_UNTRACKED_ADDRESS: &str = "brc20_untracked_after_second_transfer";
+
 #[derive(Debug, Parser, Clone)]
 pub(crate) struct Vermilion {
   #[arg(
@@ -1644,6 +1648,20 @@ impl Vermilion {
     Ok(())
   }
 
+  /// The `addresses` row for a transfer. BRC-20 inscriptions are dead after
+  /// their first transfer and ord stops reporting their later moves (see
+  /// `Inscription::brc20`), so their owner from then on is unknown: the
+  /// transfer row keeps the real recipient for history, while the addresses row
+  /// gets a sentinel so it drops out of wallet views instead of showing a stale
+  /// owner. Burns stay marked as burned.
+  fn address_row(transfer: &Transfer, brc20: bool) -> Transfer {
+    let mut row = transfer.clone();
+    if brc20 && !transfer.is_genesis && transfer.address != "burned" {
+      row.address = BRC20_UNTRACKED_ADDRESS.to_string();
+    }
+    row
+  }
+
   async fn process_transfers(index: Arc<Index>, deadpool_tx: &deadpool_postgres::Transaction<'_>, settings: Settings, fetcher: &Fetcher, block_number: u32) -> anyhow::Result<()> {
     let t1 = Instant::now();
     let transfers = index.get_transfers_by_block_height(block_number)
@@ -1864,6 +1882,7 @@ impl Vermilion {
     let t4 = Instant::now();
     let block_time = index.block_time(Height(block_number))?;
     let mut transfer_vec = Vec::new();
+    let mut address_vec = Vec::new();
     for (sequence_number, tx_offset, point, address, prev_address, price, tx_fee, tx_size, burn_metadata) in seq_point_transfer_details {
       let entry = index.get_inscription_entry_by_sequence_number(sequence_number)?
         .ok_or(anyhow::anyhow!("No inscription entry found for sequence number {} in block {} (likely due to reorg)", sequence_number, block_number))?;
@@ -1885,13 +1904,14 @@ impl Vermilion {
         is_genesis: point.outpoint.txid == id.txid,
         burn_metadata: burn_metadata,
       };
+      address_vec.push(Self::address_row(&transfer, entry.brc20));
       transfer_vec.push(transfer);
     }
     let t5 = Instant::now();
-    Self::bulk_insert_transfers(&deadpool_tx, transfer_vec.clone()).await
+    Self::bulk_insert_transfers(&deadpool_tx, transfer_vec).await
       .map_err(|err| anyhow::anyhow!("Failed to insert transfers for block {}: {}", block_number, err))?;
     let t6 = Instant::now();
-    Self::bulk_insert_addresses(&deadpool_tx, transfer_vec).await
+    Self::bulk_insert_addresses(&deadpool_tx, address_vec).await
       .map_err(|err| anyhow::anyhow!("Failed to insert addresses for block {}: {}", block_number, err))?;
     let t7 = Instant::now();
     Self::bulk_insert_inscription_blockstats(&deadpool_tx, block_number as i64).await
@@ -9020,4 +9040,46 @@ let full_query = Self::create_inscription_query_string(base_query, params);
     Ok(())
   }
 
+}
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn transfer(address: &str, is_genesis: bool) -> Transfer {
+    Transfer {
+      id: "0000000000000000000000000000000000000000000000000000000000000000i0".into(),
+      block_number: 1,
+      block_timestamp: 0,
+      satpoint: String::new(),
+      tx_offset: 0,
+      transaction: String::new(),
+      vout: 0,
+      offset: 0,
+      address: address.into(),
+      previous_address: "sender".into(),
+      price: 0,
+      tx_fee: 0,
+      tx_size: 0,
+      is_genesis,
+      burn_metadata: None,
+    }
+  }
+
+  #[test]
+  fn address_row() {
+    #[track_caller]
+    fn case(address: &str, is_genesis: bool, brc20: bool, expected: &str) {
+      let transfer = transfer(address, is_genesis);
+      let row = Vermilion::address_row(&transfer, brc20);
+      assert_eq!(row.address, expected);
+      assert_eq!(transfer.address, address, "transfer row keeps the real recipient");
+      assert_eq!(row.previous_address, transfer.previous_address);
+    }
+
+    case("bc1qowner", true, true, "bc1qowner");
+    case("bc1qrecipient", false, true, BRC20_UNTRACKED_ADDRESS);
+    case("burned", false, true, "burned");
+    case("bc1qrecipient", false, false, "bc1qrecipient");
+    case("bc1qowner", true, false, "bc1qowner");
+  }
 }
