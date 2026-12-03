@@ -52,7 +52,9 @@ mod utxo_entry;
 #[cfg(test)]
 pub(crate) mod testing;
 
-const SCHEMA_VERSION: u64 = 34;
+// 35: InscriptionEntry gained `brc20`, and BRC-20 transfers after the first are
+// no longer written to HEIGHT_TO_TRANSFERS (vermilion fork; upstream is 34).
+const SCHEMA_VERSION: u64 = 35;
 
 define_multimap_table! { LATEST_CHILD_SEQUENCE_NUMBER_TO_COLLECTION_SEQUENCE_NUMBER, u32, u32 }
 define_multimap_table! { SAT_TO_SEQUENCE_NUMBER, u64, u32 }
@@ -4917,6 +4919,156 @@ mod tests {
           .unwrap()
           .unwrap_or_default()
       )
+    }
+  }
+
+  fn transferred_sequence_numbers(context: &Context, height: u32) -> Vec<u32> {
+    let mut sequence_numbers = context
+      .index
+      .get_transfers_by_block_height(height)
+      .unwrap()
+      .into_iter()
+      .map(|(sequence_number, ..)| sequence_number)
+      .collect::<Vec<u32>>();
+    sequence_numbers.sort();
+    sequence_numbers
+  }
+
+  #[test]
+  fn brc20_transfers_after_the_first_are_not_recorded() {
+    for context in Context::configurations() {
+      context.mine_blocks(1);
+
+      let txid = context.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(
+          1,
+          0,
+          0,
+          inscription(
+            "text/plain;charset=utf-8",
+            r#"{"p":"brc-20","op":"transfer","tick":"ordi","amt":"100"}"#,
+          )
+          .to_witness(),
+        )],
+        ..default()
+      });
+      let brc20 = InscriptionId { txid, index: 0 };
+      context.mine_blocks(1);
+
+      assert!(
+        context
+          .index
+          .get_inscription_entry(brc20)
+          .unwrap()
+          .unwrap()
+          .brc20
+      );
+      assert_eq!(transferred_sequence_numbers(&context, 2), [0], "genesis");
+
+      let mut height = 2;
+      for expected in [vec![0], vec![], vec![]] {
+        let txid = context.core.broadcast_tx(TransactionTemplate {
+          inputs: &[(height as usize, 1, 0, Default::default())],
+          ..default()
+        });
+        context.mine_blocks(1);
+        height += 1;
+
+        assert_eq!(transferred_sequence_numbers(&context, height), expected);
+
+        // location tracking is unaffected by pruning
+        assert_eq!(
+          context.index.get_inscription_satpoint_by_id(brc20).unwrap(),
+          Some(SatPoint {
+            outpoint: OutPoint { txid, vout: 0 },
+            offset: 0
+          })
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn non_brc20_transfers_are_all_recorded() {
+    for context in Context::configurations() {
+      context.mine_blocks(1);
+
+      let txid = context.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(
+          1,
+          0,
+          0,
+          inscription("application/json", r#"{"p":"brc20-swap","op":"transfer"}"#).to_witness(),
+        )],
+        ..default()
+      });
+      let id = InscriptionId { txid, index: 0 };
+      context.mine_blocks(1);
+
+      assert!(
+        !context
+          .index
+          .get_inscription_entry(id)
+          .unwrap()
+          .unwrap()
+          .brc20
+      );
+
+      for height in 2..5 {
+        context.core.broadcast_tx(TransactionTemplate {
+          inputs: &[(height, 1, 0, Default::default())],
+          ..default()
+        });
+        context.mine_blocks(1);
+        assert_eq!(
+          transferred_sequence_numbers(&context, height as u32 + 1),
+          [0]
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn reinscription_on_a_spent_brc20_sat_keeps_its_own_transfers() {
+    for context in Context::configurations() {
+      context.mine_blocks(1);
+
+      context.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(
+          1,
+          0,
+          0,
+          inscription(
+            "text/plain",
+            r#"{"p":"brc-20","op":"mint","tick":"ordi","amt":"1"}"#,
+          )
+          .to_witness(),
+        )],
+        ..default()
+      });
+      context.mine_blocks(1);
+
+      // Reinscribe the same sat: genesis of sequence 1 and first transfer of the
+      // BRC-20 (sequence 0) in one transaction.
+      context.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(2, 1, 0, inscription("text/plain", "hello").to_witness())],
+        ..default()
+      });
+      context.mine_blocks(1);
+      assert_eq!(transferred_sequence_numbers(&context, 3), [0, 1]);
+
+      // Both inscriptions move together; only the non-BRC-20 one is recorded.
+      for height in 3..5 {
+        context.core.broadcast_tx(TransactionTemplate {
+          inputs: &[(height, 1, 0, Default::default())],
+          ..default()
+        });
+        context.mine_blocks(1);
+        assert_eq!(
+          transferred_sequence_numbers(&context, height as u32 + 1),
+          [1]
+        );
+      }
     }
   }
 

@@ -319,6 +319,45 @@ impl Inscription {
     witness
   }
 
+  /// BRC-20 inscriptions are only meaningful at genesis and on their first
+  /// transfer, so the index stops recording their transfers after that.
+  ///
+  /// Matches the `brc-20` metaprotocol tag, or an uncompressed body of at most
+  /// 1 KiB that is a JSON object whose `"p"` is `"brc-20"` (ASCII
+  /// case-insensitive). Content type is ignored. Other BRC-20-family protocols
+  /// (`brc20-swap`, `brc20-module`, `brc20-prog`) have their own transfer
+  /// semantics and deliberately don't match.
+  pub fn brc20(&self) -> bool {
+    const MAX_BODY_SIZE: usize = 1024;
+
+    #[derive(Deserialize)]
+    struct Protocol {
+      p: String,
+    }
+
+    if self
+      .metaprotocol()
+      .is_some_and(|metaprotocol| metaprotocol.eq_ignore_ascii_case("brc-20"))
+    {
+      return true;
+    }
+
+    if self.content_encoding.is_some() {
+      return false;
+    }
+
+    let Some(body) = self.body() else {
+      return false;
+    };
+
+    if body.len() > MAX_BODY_SIZE || !body.trim_ascii_start().starts_with(b"{") {
+      return false;
+    }
+
+    serde_json::from_slice::<Protocol>(body)
+      .is_ok_and(|protocol| protocol.p.eq_ignore_ascii_case("brc-20"))
+  }
+
   pub fn hidden(&self) -> bool {
     use regex::bytes::Regex;
 
@@ -975,6 +1014,74 @@ mod tests {
     .unwrap();
 
     assert_eq!(inscription.pointer, Some(vec![0, 1]));
+  }
+
+  #[test]
+  fn brc20() {
+    #[track_caller]
+    fn case(body: &str, expected: bool) {
+      assert_eq!(inscription("text/plain", body).brc20(), expected, "{body}");
+    }
+
+    case(
+      r#"{"p":"brc-20","op":"transfer","tick":"ordi","amt":"100"}"#,
+      true,
+    );
+    case(
+      r#"{"p":"brc-20","op":"mint","tick":"ordi","amt":"1000"}"#,
+      true,
+    );
+    case(
+      r#"{"p":"brc-20","op":"deploy","tick":"ordi","max":"21000000","lim":"1000"}"#,
+      true,
+    );
+    case(r#"  {"p": "BRC-20", "op": "transfer"}"#, true);
+    case(r#"{"op":"transfer","p":"brc-20"}"#, true);
+
+    case(r#"{"p":"brc20-swap","op":"transfer"}"#, false);
+    case(r#"{"p":"brc20-module","op":"withdraw"}"#, false);
+    case(r#"{"p":"brc20-prog","op":"deploy"}"#, false);
+    case(r#"{"p":"sns","op":"reg","name":"x.sats"}"#, false);
+    case(r#"{"p":20}"#, false);
+    case(r#"["p","brc-20"]"#, false);
+    case(r#"{"p":"brc-20""#, false);
+    case("this mentions brc-20 but is not json", false);
+    case("", false);
+
+    let padded = format!(r#"{{"p":"brc-20","op":"transfer"{}}}"#, " ".repeat(1024));
+    case(&padded, false);
+
+    assert!(
+      inscription("application/json", r#"{"p":"brc-20","op":"mint"}"#).brc20(),
+      "content type is ignored"
+    );
+
+    assert!(
+      Inscription {
+        metaprotocol: Some("brc-20".into()),
+        ..default()
+      }
+      .brc20(),
+      "metaprotocol tag"
+    );
+
+    assert!(
+      !Inscription {
+        content_encoding: Some("br".into()),
+        ..inscription("text/plain", r#"{"p":"brc-20"}"#)
+      }
+      .brc20(),
+      "compressed bodies are not inspected"
+    );
+
+    assert!(
+      !Inscription {
+        delegate: Some(inscription_id(1).value()),
+        ..default()
+      }
+      .brc20(),
+      "delegates have no body"
+    );
   }
 
   #[test]

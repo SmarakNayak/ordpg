@@ -23,6 +23,7 @@ pub(super) struct Flotsam {
 #[derive(Debug, Clone)]
 enum Origin {
   New {
+    brc20: bool,
     cursed: bool,
     fee: u64,
     gallery: bool,
@@ -35,6 +36,9 @@ enum Origin {
   Old {
     sequence_number: u32,
     old_satpoint: SatPoint,
+    /// False for BRC-20 inscriptions after their first transfer, which are
+    /// left out of HEIGHT_TO_TRANSFERS. See `Inscription::brc20`.
+    record_transfer: bool,
   },
 }
 
@@ -108,14 +112,20 @@ impl InscriptionUpdater<'_, '_> {
           offset: old_satpoint_offset,
         };
 
-        let inscription_id = InscriptionEntry::load(
+        let entry = InscriptionEntry::load(
           self
             .sequence_number_to_entry
             .get(sequence_number)?
             .unwrap()
             .value(),
-        )
-        .id;
+        );
+
+        let inscription_id = entry.id;
+
+        // An inscription that has never moved still sits in an output of its
+        // reveal transaction, so this is its first transfer exactly when the
+        // input being spent comes from that transaction.
+        let record_transfer = !entry.brc20 || old_satpoint.outpoint.txid == inscription_id.txid;
 
         let offset = total_input_value + old_satpoint_offset;
         floating_inscriptions.push(Flotsam {
@@ -124,6 +134,7 @@ impl InscriptionUpdater<'_, '_> {
           origin: Origin::Old {
             sequence_number,
             old_satpoint,
+            record_transfer,
           },
         });
 
@@ -203,6 +214,7 @@ impl InscriptionUpdater<'_, '_> {
           inscription_id,
           offset,
           origin: Origin::New {
+            brc20: inscription.payload.brc20(),
             cursed: curse.is_some() && !jubilant,
             fee: 0,
             gallery: !inscription.payload.properties().gallery.is_empty(),
@@ -395,6 +407,7 @@ impl InscriptionUpdater<'_, '_> {
       Origin::Old {
         sequence_number,
         old_satpoint,
+        ..
       } => {
         if op_return {
           let entry = InscriptionEntry::load(
@@ -427,6 +440,7 @@ impl InscriptionUpdater<'_, '_> {
         (false, sequence_number)
       }
       Origin::New {
+        brc20,
         cursed,
         fee,
         gallery,
@@ -558,6 +572,7 @@ impl InscriptionUpdater<'_, '_> {
         self.sequence_number_to_entry.insert(
           sequence_number,
           &InscriptionEntry {
+            brc20,
             charms,
             fee,
             height: self.height,
@@ -618,6 +633,10 @@ impl InscriptionUpdater<'_, '_> {
     output_utxo_entry.push_inscription(sequence_number, satpoint.offset, index);
     let old_satpoint = match cloned_flotsam.origin {
       Origin::New { .. } => SatPoint{outpoint: OutPoint::null(), offset: 0},
+      Origin::Old {
+        record_transfer: false,
+        ..
+      } => return Ok(()),
       Origin::Old { old_satpoint, .. } => old_satpoint,
     };
     let transfer: [u8; 96] = {

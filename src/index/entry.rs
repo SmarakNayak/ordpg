@@ -289,6 +289,7 @@ impl Entry for RuneId {
 
 #[derive(Debug, Eq, PartialEq, Clone)]
 pub struct InscriptionEntry {
+  pub brc20: bool,
   pub charms: u16,
   pub fee: u64,
   pub height: u32,
@@ -302,6 +303,7 @@ pub struct InscriptionEntry {
 }
 
 pub(crate) type InscriptionEntryValue = (
+  bool,               // brc20
   u16,                // charms
   u64,                // fee
   u32,                // height
@@ -320,6 +322,7 @@ impl Entry for InscriptionEntry {
   #[rustfmt::skip]
   fn load(
     (
+      brc20,
       charms,
       fee,
       height,
@@ -333,6 +336,7 @@ impl Entry for InscriptionEntry {
     ): InscriptionEntryValue,
   ) -> Self {
     Self {
+      brc20,
       charms,
       fee,
       height,
@@ -348,6 +352,7 @@ impl Entry for InscriptionEntry {
 
   fn store(self) -> Self::Value {
     (
+      self.brc20,
       self.charms,
       self.fee,
       self.height,
@@ -504,6 +509,7 @@ mod tests {
       .unwrap();
 
     let entry = InscriptionEntry {
+      brc20: true,
       charms: 0,
       fee: 1,
       height: 2,
@@ -516,7 +522,19 @@ mod tests {
       timestamp: 9,
     };
 
-    let value = (0, 1, 2, false, id.store(), 3, vec![4, 5, 6], Some(7), 8, 9);
+    let value = (
+      true,
+      0,
+      1,
+      2,
+      false,
+      id.store(),
+      3,
+      vec![4, 5, 6],
+      Some(7),
+      8,
+      9,
+    );
 
     assert_eq!(entry.clone().store(), value);
     assert_eq!(InscriptionEntry::load(value), entry);
