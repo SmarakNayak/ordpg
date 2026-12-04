@@ -64,10 +64,16 @@ use serde_json::{Value as JsonValue, value::Number as JsonNumber};
 use ciborium::value::Value as CborValue;
 use base64::engine::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use serde_aux::prelude::*;
 
 use deadpool_postgres::{ManagerConfig, Pool as deadpool, RecyclingMethod};
 use tokio_postgres::NoTls;
+
+const COLLECTION_SNAPSHOT_URL: &str = "https://github.com/SmarakNayak/vermilion/releases/download/magiceden-snapshot-20261204";
+// (table, sha256 of its .tsv.gz), in load order
+const COLLECTION_SNAPSHOT_FILES: [(&str, &str); 2] = [
+  ("collection_list", "f3d26de11632b9497324775dd4876616207456d9cbabddecaec10d3a31621a43"),
+  ("collections", "fcaf7630330d5073762511b930bc6b87f481fd0e99437a75fd24f776c2765dd9"),
+];
 use tokio_postgres::binary_copy::BinaryCopyInWriter;
 use tokio_postgres::types::{ToSql, Type};
 use futures::pin_mut;
@@ -79,7 +85,6 @@ use bitcoin::{
   secp256k1::Secp256k1
 };
 
-use csv;
 
 mod rune_indexer;
 mod database;
@@ -632,59 +637,6 @@ pub struct DiscoverItem {
   inscriptions: Vec<FullMetadata>
 }
 
-fn deserialize_date<'de, D>(deserializer: D) -> Result<i64, D::Error>
-where
-  D: serde::Deserializer<'de>,
-{
-  let s = String::deserialize(deserializer)?;
-  let datetime = DateTime::parse_from_rfc2822(&s.as_str());
-  match datetime {
-      Ok(datetime) => Ok(datetime.timestamp_millis()),
-      Err(_) => Err(serde::de::Error::custom("invalid date")),
-  }
-}
-
-fn default_json_null() -> serde_json::Value {
-  serde_json::Value::Null
-}
-
-#[derive(Deserialize, Serialize, Clone)]
-pub struct CollectionMetadata {
-  #[serde(rename(deserialize = "symbol"))]
-  collection_symbol: String,
-  name: Option<String>,
-  #[serde(rename(deserialize = "imageURI"))]
-  image_uri: Option<String>,
-  #[serde(rename(deserialize = "inscriptionIcon"))]
-  inscription_icon: Option<String>,
-  description: Option<String>,
-  #[serde(default, deserialize_with = "deserialize_option_number_from_string")]
-  supply: Option<i64>,
-  #[serde(rename(deserialize = "twitterLink"))]
-  twitter: Option<String>,
-  #[serde(rename(deserialize = "discordLink"))]
-  discord: Option<String>,
-  #[serde(rename(deserialize = "websiteLink"))]
-  website: Option<String>,
-  #[serde(default, deserialize_with = "deserialize_option_number_from_string")]
-  min_inscription_number: Option<i64>,
-  #[serde(default, deserialize_with = "deserialize_option_number_from_string")]
-  max_inscription_number: Option<i64>,
-  #[serde(rename(deserialize = "createdAt"), deserialize_with = "deserialize_date")]
-  date_created: i64
-}
-
-#[derive(Deserialize, Clone)]
-pub struct Collection {
-  id: String,
-  #[serde(rename(deserialize = "inscriptionNumber"))]
-  number: i64,
-  #[serde(rename(deserialize = "collectionSymbol"))]
-  collection_symbol: String,
-  #[serde(rename(deserialize = "meta"), default = "default_json_null")]
-  off_chain_metadata: serde_json::Value
-}
-
 #[derive(Serialize, JsonSchema)]
 pub struct CollectionSummary {
   collection_symbol: String,
@@ -936,12 +888,7 @@ impl Vermilion {
     let block_indexer_clone = self.clone();
     let block_indexer_thread = block_indexer_clone.run_block_indexer(settings.clone(), index.clone());
 
-    //4. Run Collection Indexer
-    println!("Collection Indexer Starting");
-    let collection_indexer_clone = self.clone();
-    let collection_indexer_thread = collection_indexer_clone.run_collection_indexer(settings.clone());
-
-    //5. Run Postgres Notification Listener
+    //4. Run Postgres Notification Listener
     println!("Postgres Notification Listener Starting");
     let pg_listener_clone = self.clone();
     let pg_listener_thread = pg_listener_clone.postgres_notification_listener(settings.clone(), index.clone());
@@ -951,8 +898,6 @@ impl Vermilion {
     println!("Server thread joined");
     let block_thread_result = block_indexer_thread.join();
     println!("Block thread joined");
-    let collection_thread_result = collection_indexer_thread.join();
-    println!("Collection thread joined");
     let pg_listener_thread_result = pg_listener_thread.join();
     println!("Postgres listener thread joined");
      // Shutdown api server last
@@ -964,9 +909,6 @@ impl Vermilion {
     }
     if block_thread_result.is_err() {
       println!("Error joining address indexer thread: {:?}", block_thread_result.unwrap_err());
-    }
-    if collection_thread_result.is_err() {
-      println!("Error joining collection indexer thread: {:?}", collection_thread_result.unwrap_err());
     }
     if pg_listener_thread_result.is_err() {
       println!("Error joining postgres notification listener thread: {:?}", pg_listener_thread_result.unwrap_err());
@@ -1151,60 +1093,6 @@ impl Vermilion {
       }
     });
     return server_thread;
-  }
-
-  pub(crate) fn run_collection_indexer(self, settings: Settings) -> JoinHandle<()> {
-    let address_indexer_thread = thread::spawn(move ||{
-      let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-      rt.block_on(async move {
-        let pool = match Self::get_deadpool(settings.clone()).await {
-          Ok(deadpool) => deadpool,
-          Err(err) => {
-            println!("Error creating deadpool: {:?}", err);
-            return;
-          }
-        };
-        let init_result = Self::initialize_collection_tables(pool.clone()).await;
-        if init_result.is_err() {
-          println!("Error initializing collection tables: {:?}", init_result.unwrap_err());
-          return;
-        }
-        let mut last_update = std::time::Instant::now() - std::time::Duration::from_secs(86401); // Force initial update
-        loop {
-          let t0 = Instant::now();
-          // break if ctrl-c is received
-          if SHUTTING_DOWN.load(atomic::Ordering::Relaxed) {
-            break;
-          }
-          let force_update = t0.duration_since(last_update) >= std::time::Duration::from_secs(86400);
-          match Self::update_all_tokens(pool.clone(), settings.clone(), force_update).await {
-            Ok(update) => {
-              let t1 = Instant::now();
-              if update {
-                last_update = t1;
-                log::info!("Collection indexer: Updated all tokens in {:?}, forced: {}", t1.duration_since(t0), force_update);
-              } else {
-                log::info!("Collection indexer: No updates needed");
-              }
-            },
-            Err(err) => {
-              if err.to_string() == "Shutting down" {
-                break;
-              }
-              log::warn!("Error updating all tokens: {:?}", err);
-              tokio::time::sleep(Duration::from_secs(60)).await;
-              continue;
-            }
-          };
-          tokio::time::sleep(Duration::from_secs(60)).await;
-        }
-        println!("Collection indexer stopped");
-      })
-    });
-    return address_indexer_thread;
   }
 
   pub(crate) fn postgres_notification_listener(self, settings: Settings, index: Arc<Index>) -> JoinHandle<()> {
@@ -2142,508 +2030,6 @@ impl Vermilion {
     Ok(())
   }
 
-  //Collection indexer helper functions
-  async fn get_historical_collections() -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let contents = tokio::fs::read_to_string(std::path::Path::new("collection_symbols.csv")).await?;
-    let mut reader = csv::Reader::from_reader(contents.as_bytes());
-    let mut collections = Vec::new();
-    for result in reader.records() {
-        let record = result?;
-        collections.push(record.get(0).unwrap().to_string());
-    }
-    Ok(collections)
-}
-
-  async fn get_all_collection_metadata(settings: Settings) -> Result<Vec<CollectionMetadata>, Box<dyn std::error::Error>> {
-    let mut collections = Vec::new();
-
-    let url = format!("https://api-mainnet.magiceden.dev/v2/ord/btc/collections");
-    let client = reqwest::Client::new();
-    let mut headers = reqwest::header::HeaderMap::new();
-    let token = settings.magiceden_api_key().map(|s| s.to_string()).ok_or("No Magic Eden Api key found")?;
-    headers.insert(reqwest::header::AUTHORIZATION, format!("Bearer {}", token).parse().unwrap());
-
-    for attempt in 0..10 {
-      // break if ctrl-c is received
-      if SHUTTING_DOWN.load(atomic::Ordering::Relaxed) {
-        return Err("Shutting down".into());
-      }
-      let response = client.get(&url).headers(headers.clone()).send().await?;
-
-      if response.status() == 429 {
-        log::info!("Rate limit exceeded getting all collections: {}, retrying in {} minutes", response.status(), attempt + 1);
-        log::info!("{}", response.text().await?);
-        tokio::time::sleep(std::time::Duration::from_secs(60*(attempt+1))).await;
-        continue;
-      }
-
-      if response.status() != 200 {
-        if attempt == 2 {
-          return Err(format!("Failed to fetch all collection metadata after 3 attempts").into());
-        }
-        println!("Error getting all collections: {}, retrying in {} minutes", response.status(), attempt + 1);
-        println!("{}", response.text().await?);
-        tokio::time::sleep(std::time::Duration::from_secs(60*(attempt+1))).await;
-        continue;
-      }
-
-      let data: Vec<JsonValue> = response.json().await?;
-
-      for item in data {
-        if let Some(symbol) = item["symbol"].as_str() {
-          if symbol.starts_with("domain_dot") {
-            continue;
-          }
-          if symbol.starts_with("brc20_") {
-            continue;
-          }
-          if symbol == "btc-name" {
-            continue;
-          }
-          if symbol == "rare-sats" || symbol == "uncommons" || symbol == "cursed" {
-            continue;
-          }
-          if symbol == "sub-100" || symbol == "sub-1k" || symbol == "sub-5k"|| symbol == "sub-10k" || symbol == "sub-100k"  {
-            continue;
-          }
-          let metadata: CollectionMetadata = serde_json::from_value(item.clone())?;
-          collections.push(metadata);
-        }
-      }
-      log::info!("{} collections detected", collections.len());
-      return Ok(collections);
-    }
-
-    Err(format!("Failed to fetch all collection metadata after 10 attempts").into())
-  }
-
-  async fn get_recently_traded_collections() -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let mut collections = Vec::new();
-    let mut offset = 0;
-
-    for _attempt in 0..10  {
-      // break if ctrl-c is received
-      if SHUTTING_DOWN.load(atomic::Ordering::Relaxed) {
-        return Err("Shutting down".into());
-      }
-      let url = format!(
-        "https://stats-mainnet.magiceden.io/collection_stats/search/bitcoin?window=30d&limit=1000&offset={}&sort=totalVolume&direction=desc",
-        offset
-      );
-
-      let response = reqwest::get(&url).await?;
-
-      if response.status() == 429 {
-        log::info!("Error getting recently traded collections: {}", response.status());
-        log::info!("{}", response.text().await?);
-        log::info!("Rate limit exceeded, retrying in 2 minutes");
-        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
-        continue;
-      }
-
-      if response.status() != 200 {
-        println!("Error getting recently traded collections: {}", response.status());
-        println!("{}", response.text().await?);
-        break;
-      }
-
-      let data: Vec<JsonValue> = response.json().await?;
-      if data.is_empty() {
-        break;
-      }
-
-      for item in data {
-        if let Some(total_vol) = item["totalVol"].as_f64() {
-          if total_vol <= 0.0 {
-            log::debug!("{}", serde_json::to_string_pretty(&item)?);
-            log::info!("{} recently traded collections detected", collections.len());
-            return Ok(collections);
-          }
-        }
-        if let Some(symbol) = item["collectionSymbol"].as_str() {
-          if symbol.starts_with("domain_dot") {
-            continue;
-          }
-          if symbol.starts_with("brc20_") {
-            continue;
-          }
-          if symbol == "rare-sats" || symbol == "cursed" {
-            continue;
-          }
-          collections.push(symbol.to_string());
-        }
-      }
-
-      offset += 1000;
-    }
-
-    log::info!("{} recently traded collections detected", collections.len());
-    Ok(collections)
-}
-
-  async fn get_collection_metadata(settings: Settings, symbol: &str) -> Result<Option<CollectionMetadata>, Box<dyn std::error::Error>> {
-    let url = format!(
-        "https://api-mainnet.magiceden.dev/v2/ord/btc/tokens?limit=20&offset=0&collectionSymbol={}",
-        symbol
-    );
-    let client = reqwest::Client::new();
-    let mut headers = reqwest::header::HeaderMap::new();
-    let token = settings.magiceden_api_key().map(|s| s.to_string()).ok_or("No Magic Eden Api key found")?;
-    headers.insert(reqwest::header::AUTHORIZATION, format!("Bearer {}", token).parse().unwrap());
-
-    for attempt in 0..10 {
-      // break if ctrl-c is received
-      if SHUTTING_DOWN.load(atomic::Ordering::Relaxed) {
-        return Err("Shutting down".into());
-      }
-      let request_start_time = Instant::now();
-      let response = client.get(&url).headers(headers.clone()).send().await?;
-      log::debug!(
-        "Got metadata for {} in {:.2} seconds",
-        symbol,
-        request_start_time.elapsed().as_secs_f64()
-      );
-
-      if response.status() == 429 {
-        log::info!("Rate limit exceeded getting collection metadata for {}: {}", symbol, response.status());
-        log::info!("{}", response.text().await?);
-        log::info!("Retrying in {} minutes", attempt+1);
-        tokio::time::sleep(std::time::Duration::from_secs(60*(attempt+1))).await;
-        continue;
-      }
-
-      if response.status() != 200 {
-        log::info!("Error getting collection metadata for {}: {}", symbol, response.status());
-        log::info!("{}", response.text().await?);
-        log::info!("Retrying in {} minutes", attempt+1);
-        tokio::time::sleep(std::time::Duration::from_secs(60*(attempt+1))).await;
-        continue;
-      }
-
-      let data: JsonValue = response.json().await?;
-      if let Some(tokens) = data["tokens"].as_array() {
-        if let Some(first_token) = tokens.first() {
-          if let Some(item_type) = first_token.get("itemType") {
-            if item_type.as_str() == Some("UTXO") {//skip rare-sats
-              return Ok(None);
-            }
-          }
-          if let Some(_domain) = first_token.get("domain") { //Skip domain collections
-            log::info!("Skipping domain collection: {}", symbol);
-            return Ok(None);
-          }
-          if let Some(collection) = first_token.get("collection") {
-            if let Some(_brc20) = collection.get("brc20") { //Skip brc20 collections
-              return Ok(None);
-            } else {
-              let metadata: CollectionMetadata = serde_json::from_value(collection.clone())?;
-              return Ok(Some(metadata));
-            }
-          }
-        }
-      }
-      return Ok(None);
-    }
-
-    Err(format!("Failed to fetch metadata after 5 attempts for {}", symbol).into())
-  }
-
-  async fn get_bulk_collection_metadata(settings: Settings, collections: Vec<String>, cached_collection_metadata: Vec<CollectionMetadata>) -> Result<Vec<CollectionMetadata>, Box<dyn std::error::Error>> {
-    let mut traded_metadata = Vec::new();
-    println!("Getting metadata for traded collections: {}", collections.len());
-    let mut t0 = Instant::now();
-    for (i, symbol) in collections.iter().enumerate() {
-      // break if ctrl-c is received
-      if SHUTTING_DOWN.load(atomic::Ordering::Relaxed) {
-        return Err("Shutting down".into());
-      }
-      if let Some(metadata) = cached_collection_metadata.iter().find(|m| m.collection_symbol == *symbol) {
-        traded_metadata.push(metadata.clone());
-        continue;
-      }
-      if let Some(metadata) = Self::get_collection_metadata(settings.clone(), symbol).await? {
-        traded_metadata.push(metadata);
-      }
-      if i % 100 == 0 {
-        log::info!("Got metadata for 100 collections in {:.2} seconds, {} indexed so far", t0.elapsed().as_secs_f64(), i);
-        t0 = Instant::now();
-      }
-    }
-
-    Ok(traded_metadata)
-  }
-
-  async fn get_stored_collection_metadata(pool: deadpool_postgres::Pool) -> Result<Vec<CollectionMetadata>, Box<dyn std::error::Error>> {
-    let mut collections = Vec::new();
-    let conn = pool.get().await?;
-    let query = "SELECT * from collection_list";
-    let rows = conn.query(query, &[]).await?;
-    for row in rows {
-      let metadata = CollectionMetadata {
-        collection_symbol: row.get("collection_symbol"),
-        name: row.get("name"),
-        image_uri: row.get("image_uri"),
-        inscription_icon: row.get("inscription_icon"),
-        description: row.get("description"),
-        supply: row.get("supply"),
-        twitter: row.get("twitter"),
-        discord: row.get("discord"),
-        website: row.get("website"),
-        min_inscription_number: row.get("min_inscription_number"),
-        max_inscription_number: row.get("max_inscription_number"),
-        date_created: row.get("date_created"),
-      };
-      collections.push(metadata);
-    }
-    Ok(collections)
-  }
-
-  async fn get_new_collection_symbols(pool: deadpool_postgres::Pool, settings: Settings, traded_collections: Vec<CollectionMetadata>) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let stored_collections = Self::get_stored_collection_metadata(pool.clone()).await?;
-    //let traded_collections = Self::get_recently_traded_collection_metadata(settings.clone()).await?;
-    let mut update_symbols = Vec::new();
-    let mut count = 0;
-    let total = traded_collections.len();
-    for traded_collection in traded_collections {
-      // break if ctrl-c is received
-      if SHUTTING_DOWN.load(atomic::Ordering::Relaxed) {
-        return Err("Shutting down".into());
-      }
-      count += 1;
-      if let Some(stored_collection) = stored_collections.iter().find(|item| item.collection_symbol == traded_collection.collection_symbol) {
-        if stored_collection.supply != traded_collection.supply {
-          log::info!("Supply in metadata for {} updated from stored: {:?} to traded: {:?}, {}/{} checked", traded_collection.collection_symbol, stored_collection.supply, traded_collection.supply, count, total);
-          update_symbols.push(traded_collection.collection_symbol.clone());
-        } else {
-          //compare actual supplies - update if different
-          let stored_supply = Self::get_stored_collection_supply(pool.clone(), traded_collection.collection_symbol.clone()).await?;
-          if Self::is_me_supply_larger(settings.clone(), &traded_collection.collection_symbol, stored_supply as u64).await? {
-            log::info!("Detected supply larger than {} on ME for Symbol {}, {}/{} checked",stored_supply, traded_collection.collection_symbol, count, total);
-            update_symbols.push(traded_collection.collection_symbol.clone());
-          }
-        }
-      } else {
-        // Symbol in traded but not in stored
-        log::info!("Symbol {} has not been stored, {}/{} checked", traded_collection.collection_symbol, count, total);
-        update_symbols.push(traded_collection.collection_symbol.clone());
-      }
-    }
-    Ok(update_symbols)
-  }
-
-  async fn get_tokens(settings: Settings, symbol: &str) -> Result<Vec<Collection>, Box<dyn std::error::Error>> {
-    let mut tokens = Vec::new();
-    let mut offset = 0;
-    let start_time = Instant::now();
-    let client = reqwest::Client::new();
-    let mut retry_count = 0;
-
-    loop {
-      // break if ctrl-c is received
-      if SHUTTING_DOWN.load(atomic::Ordering::Relaxed) {
-        return Err("Shutting down".into());
-      }
-      let url = format!(
-        "https://api-mainnet.magiceden.dev/v2/ord/btc/tokens?limit=100&offset={}&sortBy=inscriptionNumberAsc&collectionSymbol={}",
-        offset, symbol
-      );
-      let mut headers = reqwest::header::HeaderMap::new();
-      let token = settings.magiceden_api_key().map(|s| s.to_string()).ok_or("No Magic Eden Api key found")?;
-      headers.insert(reqwest::header::AUTHORIZATION, format!("Bearer {}", token).parse().unwrap());
-
-      let request_start_time = Instant::now();
-      let response = match client.get(&url).headers(headers).send().await {
-        Ok(resp) => resp,
-        Err(e) => {
-          println!("Error occurred: {}", e);
-          tokio::time::sleep(Duration::from_secs(5)).await;
-          continue;
-        }
-      };
-
-      log::debug!(
-        "Got 100 tokens for {} at offset {} in {:.2} seconds",
-        symbol,
-        offset,
-        request_start_time.elapsed().as_secs_f64()
-      );
-
-      if response.status() == 429 {
-        retry_count += 1;
-        log::info!("Error getting tokens for {}: {}", symbol, response.status());
-        log::info!("{}", response.text().await?);
-        log::info!("Rate limit exceeded, retrying in {} minutes", retry_count);
-        tokio::time::sleep(std::time::Duration::from_secs(60*(retry_count))).await;
-        continue;
-      }
-
-      if response.status() != 200 {
-        retry_count += 1;
-        if retry_count < 10 {
-          log::info!("Error getting tokens for {}: {}", symbol, response.status());
-          log::info!("{}", response.text().await?);
-          log::info!("Retrying in {} minutes", retry_count);
-          tokio::time::sleep(std::time::Duration::from_secs(60*(retry_count))).await;
-          continue;
-        }
-        log::info!("Error getting tokens for {}: {}", symbol, response.status());
-        log::info!("{}", response.text().await?);
-        return Err("Error occurred, 200 not returned".into());
-      }
-
-      let data: JsonValue = response.json().await?;
-      if let Some(tokens_data) = data.get("tokens") {
-        let new_tokens: Vec<Collection> = match tokens_data.as_array()
-          .ok_or("tokens is not an array")?
-          .iter()
-          .map(|token| serde_json::from_value(token.clone()))
-          .collect::<Result<_, _>>() {
-          Ok(tokens) => tokens,
-          Err(e) => {
-            log::info!("Failed to parse tokens response for {}: {}, response: {:?}", symbol, e, data);
-            return Err(format!("Failed to parse tokens for {}: {}", symbol, e).into());
-          }
-        };
-        tokens.extend(new_tokens.clone());
-        if new_tokens.len() < 100 {
-          break;
-        }
-      } else {
-        break;
-      }
-
-      retry_count = 0; // reset retry count on successful response
-      offset += 100;
-      if offset > 25000 {
-        tokens = Vec::new();
-        log::info!(">25k tokens for {} - returning nothing", symbol);
-        break;
-      }
-    }
-
-    log::info!(
-      "Got {} tokens for {} in {:.2} seconds",
-      tokens.len(),
-      symbol,
-      start_time.elapsed().as_secs_f64()
-    );
-    Ok(tokens)
-  }
-
-  async fn is_me_supply_larger(settings: Settings, symbol: &str, stored_supply: u64) -> Result<bool, Box<dyn std::error::Error>> {
-    let expected_remainder = stored_supply % 20; // magic eden requires multiples of 20
-    let offset = stored_supply - expected_remainder;
-    let url = format!(
-      "https://api-mainnet.magiceden.dev/v2/ord/btc/tokens?limit=20&offset={}&collectionSymbol={}",
-      offset,
-      symbol
-    );
-    let mut headers = reqwest::header::HeaderMap::new();
-    let token = settings.magiceden_api_key().map(|s| s.to_string()).ok_or("No Magic Eden Api key found")?;
-    headers.insert(reqwest::header::AUTHORIZATION, format!("Bearer {}", token).parse().unwrap());
-    let client = reqwest::Client::new();
-    let mut retry_count = 0;
-    let response = loop {
-      let response = client.get(&url).headers(headers.clone()).send().await?;
-      if response.status() == 429 {
-        retry_count += 1;
-        log::info!("Rate limit exceeded getting supply for {}: {}", symbol, response.status());
-        log::info!("Rate limit exceeded, pausing for {} minutes", retry_count);
-        tokio::time::sleep(std::time::Duration::from_secs(retry_count*60)).await;
-        continue;
-      }
-      if response.status() != 200 {
-        retry_count += 1;
-        if retry_count < 10 {
-          log::info!("Error getting supply for {}: {}", symbol, response.status());
-          log::info!("{}", response.text().await?);
-          log::info!("Retrying in {} minutes", retry_count);
-          tokio::time::sleep(std::time::Duration::from_secs(60*(retry_count))).await;
-          continue;
-        }
-        println!("Error getting supply for {}: {}", symbol, response.status());
-        println!("{}", response.text().await?);
-        return Err("Error getting supply occurred, 200 not returned".into());
-      }
-
-      break response
-    };
-
-    let data: JsonValue = response.json().await?;
-    let tokens_array = data.get("tokens").ok_or("tokens not found")?;
-    let remainder_length = tokens_array.as_array().ok_or("tokens is not an array")?.len();
-    if remainder_length > expected_remainder as usize {
-      return Ok(true);
-    } else {
-      return Ok(false);
-    }
-  }
-
-  async fn update_all_tokens(pool: deadpool_postgres::Pool, settings: Settings, force_update: bool) -> Result<bool, Box<dyn std::error::Error>> {
-    let (all_collections, all_collection_metadata) =  match Self::get_all_collection_metadata(settings.clone()).await {
-      Ok(collections) => {
-        let all_collections = collections.clone().into_iter()
-          .map(|item| item.collection_symbol)
-          .collect::<Vec<_>>();
-        (all_collections, collections)
-      },
-      Err(e) => { // Sometimes this magiceden endpoint fails, so we fallback to recently traded collections
-        log::error!("Failed to get all collections, getting recently traded collections instead: {}", e);
-        let recently_traded_collections = Self::get_recently_traded_collections().await?;
-        (recently_traded_collections, Vec::new())
-      }
-    };
-    let historical_collections = Self::get_historical_collections().await?;
-    let collections_to_update: Vec<String> = all_collections.into_iter()
-      .chain(historical_collections)
-      .collect::<HashSet<_>>()
-      .into_iter()
-      .collect();
-
-    let recently_stored_collections = Self::get_recently_stored_collections(pool.clone()).await?;
-    //check if every collection in collections_to_update is stored
-    let new_collections = collections_to_update
-      .iter()
-      .filter(|item| !recently_stored_collections.contains(item))
-      .map(|item| item.clone())
-      .collect::<Vec<_>>();
-    if new_collections.is_empty() && !force_update {
-      log::info!("No new collections to update");
-      return Ok(false);
-    }
-
-    let collections_to_update_metadata = Self::get_bulk_collection_metadata(settings.clone(), collections_to_update.clone(), all_collection_metadata).await?;
-    let new_symbols = Self::get_new_collection_symbols(pool.clone(), settings.clone(), collections_to_update_metadata.clone()).await?;
-    for (i, symbol) in new_symbols.iter().enumerate() {
-      // break if ctrl-c is received
-      if SHUTTING_DOWN.load(atomic::Ordering::Relaxed) {
-        return Err("Shutting down".into());
-      }
-      let new_tokens = match Self::get_tokens(settings.clone(), &symbol).await {
-        Ok(tokens) => tokens,
-        Err(e) => {
-          log::info!("Failed to get tokens for {}, skipping: {}", symbol, e);
-          continue;
-        }
-      };
-      if new_tokens.is_empty() {
-        log::info!("No tokens found for {} in metadata, skipping", symbol);
-        continue;
-      }
-      let collection_metadata = collections_to_update_metadata.iter().find(|item| item.collection_symbol == symbol.clone()).ok_or("Collection metadata not found")?;
-      let mut conn = pool.get().await?;
-      let tx = conn.transaction().await?;
-      Self::insert_collection_list(&tx, vec![collection_metadata.clone()]).await?;
-      Self::remove_collection_symbol(&tx, symbol.clone()).await?;
-      Self::insert_collections(&tx, new_tokens).await?;
-      tx.commit().await?;
-      log::info!("Inserted tokens for {} in db. {} of {} updated", symbol, i+1, new_symbols.len());
-    }
-    Self::update_collection_summary(pool.clone()).await?;
-    Self::insert_recently_stored_collections(pool, collections_to_update).await?;
-    Ok(true)
-  }
-
   //Inscription Indexer Helper functions
   fn is_bitmap_style(input: &str) -> bool {
     let pattern = r"^[^ \n]+[.][^ \n]+$";
@@ -3031,7 +2417,6 @@ impl Vermilion {
     Self::create_collection_list_table(pool.clone()).await.context("Failed to create collection list table")?;
     Self::create_collections_table(pool.clone()).await.context("Failed to create collections table")?;
     Self::create_collections_summary_table(pool.clone()).await.context("Failed to create collections summary table")?;
-    Self::create_recently_stored_collection_table(pool.clone()).await.context("Failed to create recently traded collection table")?;
     Self::create_on_chain_collection_summary_table(pool.clone()).await.context("Failed to create on chain collection summary table")?;
     Self::create_gallery_table(pool.clone()).await.context("Failed to create gallery table")?;
     Self::create_gallery_summary_table(pool.clone()).await.context("Failed to create gallery summary table")?;
@@ -3066,14 +2451,46 @@ impl Vermilion {
     Self::create_ordinals_full_view(pool.clone()).await.context("Failed to create ordinals full view")?;
 
     initialize_social_tables(pool.clone()).await.context("Failed to create social tables")?;
+
+    // Indexing works without collections, so a failed download shouldn't stop it
+    if let Err(err) = Self::load_collection_snapshot(pool.clone()).await {
+      log::error!("Failed to load collection snapshot, collections will be empty: {:?}", err);
+    }
     Ok(())
   }
 
-  pub(crate) async fn initialize_collection_tables(pool: deadpool_postgres::Pool) -> anyhow::Result<()> {
-    Self::create_collection_list_table(pool.clone()).await.context("Failed to create collection list table")?;
-    Self::create_collections_table(pool.clone()).await.context("Failed to create collections table")?;
-    Self::create_collections_summary_table(pool.clone()).await.context("Failed to create collections summary table")?;
-    Self::create_recently_stored_collection_table(pool.clone()).await.context("Failed to create recently traded collection table")?;
+  /// Magic Eden, the source of the off-chain collections, has shut down. Its final data is
+  /// published as a fixed snapshot and loaded once into an empty database.
+  async fn load_collection_snapshot(pool: deadpool_postgres::Pool) -> anyhow::Result<()> {
+    let mut conn = pool.get().await?;
+    let stored: i64 = conn.query_one("SELECT count(*) FROM collection_list", &[]).await?.get(0);
+    if stored > 0 {
+      return Ok(());
+    }
+    log::info!("Loading collection snapshot from {COLLECTION_SNAPSHOT_URL}");
+    let tx = conn.transaction().await?;
+    // collection_list first: the collections insert trigger reads names from it
+    for (table, sha256) in COLLECTION_SNAPSHOT_FILES {
+      let url = format!("{COLLECTION_SNAPSHOT_URL}/{table}.tsv.gz");
+      let gz = reqwest::get(&url).await?.error_for_status()?.bytes().await?;
+      anyhow::ensure!(sha256::digest(gz.as_ref()) == sha256, "checksum mismatch for {url}");
+      let sink = tx.copy_in(&format!("COPY {table} FROM STDIN")).await?;
+      pin_mut!(sink);
+      let mut decoder = flate2::read::GzDecoder::new(gz.as_ref());
+      let mut buf = vec![0u8; 1 << 20];
+      loop {
+        let n = std::io::Read::read(&mut decoder, &mut buf)?;
+        if n == 0 {
+          break;
+        }
+        futures::SinkExt::send(&mut sink, bytes::Bytes::copy_from_slice(&buf[..n])).await?;
+      }
+      let rows = sink.finish().await?;
+      log::info!("Loaded {rows} rows into {table}");
+    }
+    tx.commit().await?;
+    // Totals for inscriptions indexed so far; later transfers are added by the transfers trigger
+    Self::update_collection_summary(pool).await?;
     Ok(())
   }
 
@@ -3503,15 +2920,6 @@ impl Vermilion {
       CREATE INDEX IF NOT EXISTS index_min_inscription_number ON collection_list (min_inscription_number);
       CREATE INDEX IF NOT EXISTS index_date_created ON collection_list (date_created);
     ").await?;
-    Ok(())
-  }
-
-  pub(crate) async fn create_recently_stored_collection_table(pool: deadpool_postgres::Pool<>) -> anyhow::Result<()> {
-    let conn = pool.get().await?;
-    conn.simple_query(
-      r"CREATE TABLE IF NOT EXISTS recently_stored_collections (
-        collection_symbol varchar(50) not null primary key
-      )").await?;
     Ok(())
   }
 
@@ -4955,153 +4363,6 @@ impl Vermilion {
   }
 
   //DB functions
-  async fn insert_collection_list(tx: &deadpool_postgres::Transaction<'_>, collection_list: Vec<CollectionMetadata>) -> anyhow::Result<()> {
-    tx.simple_query("CREATE TEMP TABLE inserts_collection_list ON COMMIT DROP AS TABLE collection_list WITH NO DATA").await?;
-    let copy_stm = r#"COPY inserts_collection_list (
-      collection_symbol,
-      name,
-      image_uri,
-      inscription_icon,
-      description,
-      supply,
-      twitter,
-      discord,
-      website,
-      min_inscription_number,
-      max_inscription_number,
-      date_created
-    ) FROM STDIN BINARY"#;
-    let col_types = vec![
-      Type::VARCHAR,
-      Type::TEXT,
-      Type::TEXT,
-      Type::VARCHAR,
-      Type::TEXT,
-      Type::INT8,
-      Type::TEXT,
-      Type::TEXT,
-      Type::TEXT,
-      Type::INT8,
-      Type::INT8,
-      Type::INT8
-    ];
-    let sink = tx.copy_in(copy_stm).await?;
-    let writer = BinaryCopyInWriter::new(sink, &col_types);
-    pin_mut!(writer);
-    for m in collection_list {
-      let mut row: Vec<&'_ (dyn ToSql + Sync)> = Vec::new();
-      row.push(&m.collection_symbol);
-      row.push(&m.name);
-      row.push(&m.image_uri);
-      let icon_short = &m.inscription_icon.map(|s| s.chars().take(80).collect::<String>());
-      row.push(icon_short);
-      row.push(&m.description);
-      row.push(&m.supply);
-      row.push(&m.twitter);
-      row.push(&m.discord);
-      row.push(&m.website);
-      row.push(&m.min_inscription_number);
-      row.push(&m.max_inscription_number);
-      row.push(&m.date_created);
-      writer.as_mut().write(&row).await?;
-    }
-    writer.finish().await?;
-    tx.simple_query("INSERT INTO collection_list SELECT * FROM inserts_collection_list ON CONFLICT (collection_symbol) DO UPDATE SET
-      name=EXCLUDED.name,
-      image_uri=EXCLUDED.image_uri,
-      inscription_icon=EXCLUDED.inscription_icon,
-      description=EXCLUDED.description,
-      supply=EXCLUDED.supply,
-      twitter=EXCLUDED.twitter,
-      discord=EXCLUDED.discord,
-      website=EXCLUDED.website,
-      min_inscription_number=EXCLUDED.min_inscription_number,
-      max_inscription_number=EXCLUDED.max_inscription_number,
-      date_created=EXCLUDED.date_created").await?;
-    Ok(())
-  }
-
-  async fn insert_collections(tx: &deadpool_postgres::Transaction<'_>, collections: Vec<Collection>) -> anyhow::Result<()> {
-    tx.simple_query("CREATE TEMP TABLE inserts_collections ON COMMIT DROP AS TABLE collections WITH NO DATA").await?;
-    let copy_stm = r#"COPY inserts_collections (
-      id,
-      number,
-      collection_symbol,
-      off_chain_metadata
-    ) FROM STDIN BINARY"#;
-    let col_types = vec![
-      Type::VARCHAR,
-      Type::INT8,
-      Type::VARCHAR,
-      Type::JSONB
-    ];
-    let sink = tx.copy_in(copy_stm).await?;
-    let writer = BinaryCopyInWriter::new(sink, &col_types);
-    pin_mut!(writer);
-    for m in collections {
-      let mut row: Vec<&'_ (dyn ToSql + Sync)> = Vec::new();
-      row.push(&m.id);
-      row.push(&m.number);
-      row.push(&m.collection_symbol);
-      row.push(&m.off_chain_metadata);
-      writer.as_mut().write(&row).await?;
-    }
-    writer.finish().await?;
-    tx.simple_query("INSERT INTO collections SELECT * FROM inserts_collections ON CONFLICT DO NOTHING").await?;
-    Ok(())
-  }
-
-  async fn remove_collection_symbol(tx: &deadpool_postgres::Transaction<'_>, collection_symbol: String) -> anyhow::Result<()> {
-    tx.execute("DELETE FROM collections WHERE collection_symbol=$1", &[&collection_symbol]).await?;
-    Ok(())
-  }
-
-  async fn insert_recently_stored_collections(pool: deadpool, symbols: Vec<String>) -> anyhow::Result<()> {
-    let mut conn = pool.get().await?;
-    let tx = conn.transaction().await?;
-    tx.simple_query("CREATE TEMP TABLE inserts_recently_stored_collections ON COMMIT DROP AS TABLE recently_stored_collections WITH NO DATA").await?;
-    let copy_stm = r#"COPY inserts_recently_stored_collections (
-      collection_symbol
-    ) FROM STDIN BINARY"#;
-    let col_types = vec![
-      Type::VARCHAR
-    ];
-    let sink = tx.copy_in(copy_stm).await?;
-    let writer = BinaryCopyInWriter::new(sink, &col_types);
-    pin_mut!(writer);
-    for symbol in symbols {
-      let mut row: Vec<&'_ (dyn ToSql + Sync)> = Vec::new();
-      row.push(&symbol);
-      writer.as_mut().write(&row).await?;
-    }
-    writer.finish().await?;
-    tx.simple_query("DELETE FROM recently_stored_collections").await?;
-    tx.simple_query("INSERT INTO recently_stored_collections SELECT * FROM inserts_recently_stored_collections ON CONFLICT DO NOTHING").await?;
-    tx.commit().await?;
-    Ok(())
-  }
-
-  async fn get_recently_stored_collections(pool: deadpool) -> anyhow::Result<Vec<String>> {
-    let conn = pool.get().await?;
-    let rows = conn.query("SELECT collection_symbol FROM recently_stored_collections", &[]).await?;
-    let mut symbols: Vec<String> = Vec::new();
-    for row in rows {
-      let symbol: String = row.get(0);
-      symbols.push(symbol);
-    }
-    Ok(symbols)
-  }
-
-  async fn get_stored_collection_supply(pool: deadpool, collection_symbol: String) -> anyhow::Result<i64> {
-    let conn = pool.get().await?;
-    let mut row = conn.query("SELECT supply from collection_summary WHERE collection_symbol=$1", &[&collection_symbol]).await?;
-    let supply: i64 = match row.pop() {
-      Some(row) => row.get(0),
-      None => 0
-    };
-    Ok(supply)
-  }
-
   async fn get_ordinal_content(pool: deadpool, inscription_id: String) -> anyhow::Result<ContentBlob> {
     let conn = pool.clone().get().await?;
 
