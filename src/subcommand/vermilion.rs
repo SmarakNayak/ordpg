@@ -1693,10 +1693,14 @@ impl Vermilion {
     let mut entries: HashMap<u32, InscriptionEntry> = HashMap::new();
     let mut untracked_rows = Vec::new();
     let mut transfers = Vec::new();
+    let mut burned = Vec::new();
     for transfer in all_transfers {
       let (sequence_number, tx_offset, old_satpoint, satpoint) = transfer;
       let entry = index.get_inscription_entry_by_sequence_number(sequence_number)?
         .ok_or(anyhow::anyhow!("No inscription entry found for sequence number {} in block {} (likely due to reorg)", sequence_number, block_number))?;
+      if Charm::Burned.is_set(entry.charms) {
+        burned.push((entry.id.to_string(), Self::charm_names(entry.charms).join(",")));
+      }
       if Self::untracks_brc20(entry.brc20, entry.id, old_satpoint) {
         untracked_rows.push(Self::untracked_address_row(entry.id, block_number, block_timestamp, tx_offset, satpoint));
       } else {
@@ -1948,6 +1952,8 @@ impl Vermilion {
     let t6 = Instant::now();
     Self::bulk_insert_addresses(&deadpool_tx, address_vec).await
       .map_err(|err| anyhow::anyhow!("Failed to insert addresses for block {}: {}", block_number, err))?;
+    Self::mark_burned(&deadpool_tx, burned).await
+      .map_err(|err| anyhow::anyhow!("Failed to mark burned inscriptions for block {}: {}", block_number, err))?;
     let t7 = Instant::now();
     Self::bulk_insert_inscription_blockstats(&deadpool_tx, block_number as i64).await
       .map_err(|err| anyhow::anyhow!("Failed to insert inscription blockstats for block {}: {}", block_number, err))?;
@@ -2932,11 +2938,7 @@ impl Vermilion {
       },
       None => "unknown"
     };
-    let charms = Charm::ALL
-      .iter()
-      .filter(|charm| charm.is_set(entry.charms))
-      .map(|charm| charm.to_string())
-      .collect();
+    let charms = Self::charm_names(entry.charms);
     let rune = index.get_spaced_rune_by_sequence_number(entry.sequence_number)?;
     let metadata = Metadata {
       id: inscription_id.to_string(),
@@ -3977,6 +3979,34 @@ impl Vermilion {
       CREATE INDEX IF NOT EXISTS index_address ON addresses (address);
     ").await?;
     Ok(())
+  }
+
+  /// ord sets the burned charm when an existing inscription is sent to OP_RETURN, but the
+  /// ordinals row only copies charms when it is first written, so carry burns over here.
+  /// `burned` holds (inscription id, comma-joined charm names) as ord has them now; the
+  /// charms are rewritten in full so they match what a fresh insert would store.
+  async fn mark_burned(tx: &deadpool_postgres::Transaction<'_>, burned: Vec<(String, String)>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if burned.is_empty() {
+      return Ok(());
+    }
+    let (ids, charms): (Vec<String>, Vec<String>) = burned.into_iter().unzip();
+    for table in ["ordinals", "ordinals_full_t"] {
+      tx.execute(
+        &format!("UPDATE {table} t SET charms = string_to_array(v.charms, ',')::varchar(15)[]
+          FROM unnest($1::varchar[], $2::text[]) AS v(id, charms)
+          WHERE t.id = v.id AND t.charms IS DISTINCT FROM string_to_array(v.charms, ',')::varchar(15)[]"),
+        &[&ids, &charms],
+      ).await?;
+    }
+    Ok(())
+  }
+
+  fn charm_names(charms: u16) -> Vec<String> {
+    Charm::ALL
+      .iter()
+      .filter(|charm| charm.is_set(charms))
+      .map(|charm| charm.to_string())
+      .collect()
   }
 
   /// One row per inscription: its last move in the block. ord returns a block's transfers
