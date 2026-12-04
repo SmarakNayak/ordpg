@@ -9120,8 +9120,8 @@ mod tests {
     let b = InscriptionId { txid: Txid::from_byte_array([2; 32]), index: 0 };
     let row = |id, tx_offset| Vermilion::untracked_address_row(id, 1, 0, tx_offset, satpoint(txid));
 
-    // key order groups by inscription; a's moves are interleaved with b's in the block
-    let rows = Vermilion::latest_address_rows(vec![row(a, 9), row(a, 2), row(b, 5)]);
+    // a's moves are interleaved with b's in the block, and its highest tx_offset is not first
+    let rows = Vermilion::latest_address_rows(vec![row(a, 2), row(b, 5), row(a, 9), row(b, 1)]);
 
     let mut picked = rows.iter().map(|r| (r.id.clone(), r.tx_offset)).collect::<Vec<_>>();
     picked.sort();
