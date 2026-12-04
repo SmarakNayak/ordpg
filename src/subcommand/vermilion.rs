@@ -1689,6 +1689,13 @@ impl Vermilion {
       .with_context(|| format!("Failed to get transfers for block {}", block_number))?;
     let block_timestamp = index.block_time(Height(block_number))?.timestamp().timestamp_millis();
 
+    // A tx's fee and size are split across every inscription it moves, including untracked
+    // BRC-20 moves, so pruning them doesn't inflate the share of the rows that are kept.
+    let transfer_counts: HashMap<Txid, u64> = all_transfers.iter().fold(HashMap::new(), |mut acc, (_, _, _, satpoint)| {
+      *acc.entry(satpoint.outpoint.txid).or_insert(0) += 1;
+      acc
+    });
+
     // Split off BRC-20 untracking transfers: they only update addresses.
     let mut entries: HashMap<u32, InscriptionEntry> = HashMap::new();
     let mut untracked_rows = Vec::new();
@@ -1713,10 +1720,6 @@ impl Vermilion {
     }
     let t2 = Instant::now();
     let mut tx_id_list = transfers.clone().into_iter().map(|(_id, _tx_offset, _,satpoint)| satpoint.outpoint.txid).collect::<Vec<_>>();
-    let transfer_counts: HashMap<Txid, u64> = tx_id_list.iter().fold(HashMap::new(), |mut acc, &x| {
-      *acc.entry(x).or_insert(0) += 1;
-      acc
-    });
     let mut prev_tx_id_list = transfers.clone().into_iter().map(|(_id, _tx_offset, previous_satpoint,_)| previous_satpoint.outpoint.txid).collect::<Vec<_>>();
     tx_id_list.append(&mut prev_tx_id_list);
     tx_id_list.retain(|x| *x != Hash::all_zeros());
