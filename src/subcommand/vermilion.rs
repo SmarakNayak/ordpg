@@ -1015,6 +1015,7 @@ impl Vermilion {
           .api_route("/gallery_holders/{gallery_id}", get(Self::gallery_holders))
           .api_route("/inscriptions_in_gallery/{gallery_id}", get_with(Self::inscriptions_in_gallery, set_comma_separated_arrays))
           .api_route("/search/{search_by_query}", get(Self::search_by_query))
+          .api_route("/search_inscriptions/{search_by_query}", get(Self::search_inscriptions))
           .api_route("/block_icon/{block}", get(Self::block_icon))
           .api_route("/sat_block_icon/{block}", get(Self::sat_block_icon))
           .api_route("/block_transfers/{block}", get(Self::block_transfers))
@@ -2652,7 +2653,43 @@ impl Vermilion {
       CREATE INDEX IF NOT EXISTS index_metadata_full_category_charm on ordinals_full_t USING GIN(content_category, charms);
       CREATE INDEX IF NOT EXISTS index_metadata_full_json on ordinals_full_t(is_json, is_maybe_json, is_bitmap_style);
     ").await?;
+    Self::create_search_index(&conn).await?;
 
+    Ok(())
+  }
+
+  /// BM25 full-text index (ParadeDB pg_search) over the searchable inscription fields.
+  /// BRC-20 mint and transfer operations are left out: they are short, near-identical
+  /// JSON documents that would crowd out real matches and make up much of the table.
+  /// Skipped when the pg_search extension isn't installed (it needs a superuser to create).
+  async fn create_search_index(conn: &deadpool_postgres::Object) -> anyhow::Result<()> {
+    conn.simple_query(r#"
+      CREATE OR REPLACE FUNCTION is_brc20_operation(content_text text) RETURNS boolean
+      LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+        SELECT coalesce(content_text ~ '"p"\s*:\s*"brc-20"' AND content_text ~ '"op"\s*:\s*"(mint|transfer)"', false)
+      $$;
+    "#).await?;
+    let installed = conn.query_one("SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_search')", &[]).await?;
+    if !installed.get::<_, bool>(0) {
+      log::warn!("pg_search extension not installed, skipping the inscription search index");
+      return Ok(());
+    }
+    conn.simple_query(r#"
+      CREATE INDEX IF NOT EXISTS ordinals_full_search_idx ON ordinals_full_t USING paradedb (
+        sequence_number,
+        (text::pdb.simple('stemmer=english')),
+        (collection_name::pdb.simple('stemmer=english')),
+        collection_symbol,
+        on_chain_metadata,
+        off_chain_metadata,
+        raw_properties,
+        metaprotocol,
+        spaced_rune,
+        content_type,
+        satributes,
+        charms
+      ) WHERE NOT is_brc20_operation(text);
+    "#).await?;
     Ok(())
   }
 
@@ -3966,6 +4003,19 @@ impl Vermilion {
     Ok(Json(inscriptions))
   }
 
+  async fn search_inscriptions(Path(SearchQuery(search_query)): Path<SearchQuery>, n: Query<QueryNumber>, State(server_config): State<ApiServerConfig>) -> Result<Json<Vec<FullMetadata>>, ApiError> {
+    let search_query = search_query.trim().to_string();
+    if search_query.is_empty() {
+      return Err(ApiError::BadRequest("Search query is empty".to_string()));
+    }
+    let n = n.0.n.unwrap_or(48).min(100) as i64;
+    let inscriptions = Self::get_inscription_text_search(server_config.deadpool, search_query.clone(), n).await.map_err(|error| {
+      log::warn!("Error getting /search_inscriptions: {}", error);
+      ApiError::InternalServerError(format!("Error searching inscriptions for {}", search_query))
+    })?;
+    Ok(Json(inscriptions))
+  }
+
   async fn recent_boosts(n: Query<QueryNumber>, State(server_config): State<ApiServerConfig>) -> Result<Json<Vec<BoostFullMetadata>>, ApiError> {
     let n = n.0.n.unwrap_or(20) as i64;
     let boosts = Self::get_recent_boosts(server_config.deadpool, n).await.map_err(|error| {
@@ -5085,6 +5135,39 @@ impl Vermilion {
     let result = conn.query(
       "SELECT * FROM ordinals_full_v order by sequence_number desc limit $1",
       &[&n]
+    ).await?;
+    let mut inscriptions = Vec::new();
+    for row in result {
+      inscriptions.push(Self::map_row_to_fullmetadata(row));
+    }
+    Ok(inscriptions)
+  }
+
+  /// Ranked BM25 search over ordinals_full_search_idx. A match in any field counts;
+  /// collection names and symbols weigh most, then protocol and sat fields, then text
+  /// and JSON metadata. The NOT is_brc20_operation(text) filter matches the partial
+  /// index predicate, which Postgres needs before it will use the index.
+  async fn get_inscription_text_search(pool: deadpool, search_query: String, n: i64) -> anyhow::Result<Vec<FullMetadata>> {
+    let conn = pool.get().await?;
+    let result = conn.query(
+      r"SELECT * FROM ordinals_full_t
+        WHERE NOT is_brc20_operation(text)
+        AND (
+          text ||| $1
+          OR collection_name ||| $1::pdb.boost(3)
+          OR collection_symbol ||| $1::pdb.boost(3)
+          OR metaprotocol ||| $1::pdb.boost(2)
+          OR spaced_rune ||| $1::pdb.boost(2)
+          OR satributes ||| $1::pdb.boost(2)
+          OR charms ||| $1::pdb.boost(2)
+          OR on_chain_metadata ||| $1
+          OR off_chain_metadata ||| $1
+          OR raw_properties ||| $1
+          OR content_type ||| $1
+        )
+        ORDER BY pdb.score(sequence_number) DESC
+        LIMIT $2",
+      &[&search_query, &n]
     ).await?;
     let mut inscriptions = Vec::new();
     for row in result {
