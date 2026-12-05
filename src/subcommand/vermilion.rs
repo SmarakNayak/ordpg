@@ -2540,7 +2540,6 @@ impl Vermilion {
         inscribed_by_address varchar(80)
       )").await?;
     conn.simple_query(r"
-      CREATE INDEX IF NOT EXISTS index_metadata_id ON ordinals (id);
       CREATE INDEX IF NOT EXISTS index_metadata_number ON ordinals (number);
       CREATE INDEX IF NOT EXISTS index_metadata_block ON ordinals (genesis_height);
       CREATE INDEX IF NOT EXISTS index_metadata_sha256 ON ordinals (sha256);
@@ -2583,7 +2582,7 @@ impl Vermilion {
     conn.simple_query(
       r"CREATE TABLE IF NOT EXISTS ordinals_full_t (
         sequence_number bigint not null primary key,
-        id varchar(80) not null,
+        id varchar(80) not null unique,
         content_length bigint,
         content_type text,
         content_encoding text,
@@ -2619,7 +2618,6 @@ impl Vermilion {
         collection_name text
       )").await?;
     conn.simple_query(r"
-      CREATE INDEX IF NOT EXISTS index_metadata_full_id ON ordinals_full_t (id);
       CREATE INDEX IF NOT EXISTS index_metadata_full_number ON ordinals_full_t (number);
       CREATE INDEX IF NOT EXISTS index_metadata_full_block ON ordinals_full_t (genesis_height);
       CREATE INDEX IF NOT EXISTS index_metadata_full_sha256 ON ordinals_full_t (sha256);
