@@ -1,5 +1,5 @@
 use super::*;
-use crate::index::{Brc20, entry::InscriptionEntry};
+use crate::index::entry::InscriptionEntry;
 use axum_server::Handle;
 use rune_indexer::process_runes;
 use rune_indexer::initialize_runes_tables;
@@ -91,10 +91,6 @@ mod database;
 mod social;
 mod social_api;
 mod api;
-
-/// `addresses.address` for BRC-20 inscriptions once they are spent, i.e. on any
-/// transfer after their first (the second counting genesis); see `Brc20`.
-pub(crate) const BRC20_UNTRACKED_ADDRESS: &str = "brc20_untracked_after_second_transfer";
 
 #[derive(Debug, Parser, Clone)]
 pub(crate) struct Vermilion {
@@ -274,6 +270,9 @@ pub struct Transfer {
   is_genesis: bool,
   #[schemars(schema_with = "empty_json_schema")]
   burn_metadata: Option<serde_json::Value>,
+  /// On a BRC-20's latest move: how many of its moves since its first transfer
+  /// were replaced and are no longer stored.
+  skipped_transfers: Option<i64>,
 }
 
 #[derive(Clone, Serialize)]
@@ -1326,7 +1325,7 @@ impl Vermilion {
           };
           if last_consistent_block < block_number.saturating_sub(1) {
             log::warn!("Detected reorg, resetting block number to last consistent block: {:?}", last_consistent_block);
-            match Self::handle_reorg(deadpool.clone(), last_consistent_block).await {
+            match Self::handle_reorg(deadpool.clone(), index.clone(), &settings, &fetcher, last_consistent_block).await {
               Ok(_) => {
                 log::info!("Successfully handled reorg, reset block number to {:?}", last_consistent_block);
               },
@@ -1506,7 +1505,7 @@ impl Vermilion {
     Ok(previous_block_number)
   }
 
-  async fn handle_reorg(pool: deadpool_postgres::Pool<>, last_good_block: u32) -> anyhow::Result<()> {
+  async fn handle_reorg(pool: deadpool_postgres::Pool<>, index: Arc<Index>, settings: &Settings, fetcher: &Fetcher, last_good_block: u32) -> anyhow::Result<()> {
     // 1. tables to rollback: rest should be fine
     // ordinals
     // - editions
@@ -1529,7 +1528,14 @@ impl Vermilion {
     tx.execute("DELETE FROM inscription_blockstats WHERE block_number > $1", &[&(last_good_block as i64)]).await?;
     tx.execute("DELETE FROM runes WHERE block > $1", &[&(last_good_block as i64)]).await?;
     tx.execute("DELETE FROM ordinals_full_t WHERE genesis_height > $1", &[&(last_good_block as i64)]).await?;
+    // BRC-20 latest moves rolled back here may have replaced older ones, which
+    // ord has restored: collect them first to put the restored moves back.
+    let rolled_back_latest_moves: Vec<String> = tx.query(
+      "SELECT DISTINCT id FROM transfers WHERE block_number > $1 AND skipped_transfers IS NOT NULL",
+      &[&(last_good_block as i64)]
+    ).await?.iter().map(|row| row.get("id")).collect();
     tx.execute("DELETE FROM transfers WHERE block_number > $1", &[&(last_good_block as i64)]).await?;
+    Self::restore_brc20_latest_moves(&tx, &index, settings, fetcher, last_good_block, rolled_back_latest_moves).await?;
     tx.execute("DELETE FROM editions WHERE id IN (SELECT id from ordinals WHERE genesis_height > $1)", &[&(last_good_block as i64)]).await?;
     tx.execute("DELETE FROM inscription_galleries WHERE gallery_id IN (SELECT id from ordinals WHERE genesis_height > $1)", &[&(last_good_block as i64)]).await?;
     tx.execute("DELETE FROM ordinals WHERE genesis_height > $1", &[&(last_good_block as i64)]).await?;
@@ -1538,38 +1544,47 @@ impl Vermilion {
     Ok(())
   }
 
-  /// Whether a transfer reported by ord is the one that spends a BRC-20
-  /// inscription. ord records a BRC-20's genesis, its first transfer, and then
-  /// exactly one more transfer to mark it untracked (see `Brc20`). Genesis has
-  /// a null old satpoint and the first transfer spends an output of the reveal
-  /// transaction, so anything else is the untracking transfer.
-  fn untracks_brc20(brc20: Brc20, inscription_id: InscriptionId, old_satpoint: SatPoint) -> bool {
-    brc20 != Brc20::None
-      && !old_satpoint.outpoint.is_null()
-      && old_satpoint.outpoint.txid != inscription_id.txid
-  }
-
-  /// The `addresses` row for an untracked BRC-20: its owner from here on is
-  /// unknown, so it gets a sentinel address and drops out of wallet views. No
-  /// transfers row is written and no transaction is fetched for it.
-  fn untracked_address_row(inscription_id: InscriptionId, block_number: u32, block_timestamp: i64, tx_offset: u32, satpoint: SatPoint) -> Transfer {
-    Transfer {
-      id: inscription_id.to_string(),
-      block_number: block_number.into(),
-      block_timestamp,
-      satpoint: satpoint.to_string(),
-      tx_offset: tx_offset.into(),
-      transaction: satpoint.outpoint.txid.to_string(),
-      vout: satpoint.outpoint.vout as i32,
-      offset: satpoint.offset as i64,
-      address: BRC20_UNTRACKED_ADDRESS.to_string(),
-      previous_address: String::new(),
-      price: 0,
-      tx_fee: 0,
-      tx_size: 0,
-      is_genesis: false,
-      burn_metadata: None,
+  /// Put back the BRC-20 latest moves that ord restored after a reorg: those of
+  /// `ids` whose latest move is now at or below `last_good_block`. Moves above it
+  /// are inserted when their blocks are indexed again.
+  async fn restore_brc20_latest_moves(tx: &deadpool_postgres::Transaction<'_>, index: &Arc<Index>, settings: &Settings, fetcher: &Fetcher, last_good_block: u32, ids: Vec<String>) -> anyhow::Result<()> {
+    let mut by_height: BTreeMap<u32, Vec<(InscriptionEntry, u32)>> = BTreeMap::new();
+    for id in ids {
+      let Some(entry) = index.get_inscription_entry(InscriptionId::from_str(&id)?)? else { continue };
+      if let Some((height, skipped)) = index.get_brc20_latest(entry.sequence_number)? {
+        if height <= last_good_block {
+          by_height.entry(height).or_default().push((entry, skipped));
+        }
+      }
     }
+    let mut rows = Vec::new();
+    for (height, moved) in by_height {
+      let block_timestamp = index.block_time(Height(height))?.timestamp().timestamp_millis();
+      let mut entries = HashMap::new();
+      let mut skipped = HashMap::new();
+      for (entry, count) in moved {
+        skipped.insert(entry.sequence_number, count);
+        entries.insert(entry.sequence_number, entry);
+      }
+      let transfers = index.get_transfers_by_block_height(height)?
+        .into_iter()
+        .filter(|(sequence_number, _, old_satpoint, _)| entries.get(sequence_number)
+          .is_some_and(|entry| Index::is_brc20_latest_move(entry.brc20, entry.id, *old_satpoint)))
+        .collect::<Vec<_>>();
+      if transfers.is_empty() {
+        continue;
+      }
+      rows.extend(Self::build_transfer_rows(index, settings, fetcher, height, block_timestamp, transfers, &entries, &skipped).await?);
+    }
+    if rows.is_empty() {
+      return Ok(());
+    }
+    // bulk_insert_addresses creates a temp table that lasts until commit, so insert once
+    Self::bulk_insert_transfers(tx, rows.clone()).await
+      .map_err(|err| anyhow::anyhow!("Failed to restore BRC-20 latest moves: {}", err))?;
+    Self::bulk_insert_addresses(tx, rows).await
+      .map_err(|err| anyhow::anyhow!("Failed to restore BRC-20 latest move addresses: {}", err))?;
+    Ok(())
   }
 
   async fn process_transfers(index: Arc<Index>, deadpool_tx: &deadpool_postgres::Transaction<'_>, settings: Settings, fetcher: &Fetcher, block_number: u32) -> anyhow::Result<()> {
@@ -1578,33 +1593,74 @@ impl Vermilion {
       .with_context(|| format!("Failed to get transfers for block {}", block_number))?;
     let block_timestamp = index.block_time(Height(block_number))?.timestamp().timestamp_millis();
 
-    // Split off BRC-20 untracking transfers: they only update addresses.
     let mut entries: HashMap<u32, InscriptionEntry> = HashMap::new();
-    let mut untracked_rows = Vec::new();
+    let mut skipped: HashMap<u32, u32> = HashMap::new();
     let mut transfers = Vec::new();
     let mut burned = Vec::new();
     for transfer in all_transfers {
-      let (sequence_number, tx_offset, old_satpoint, satpoint) = transfer;
+      let (sequence_number, _tx_offset, old_satpoint, _satpoint) = transfer;
       let entry = index.get_inscription_entry_by_sequence_number(sequence_number)?
         .ok_or(anyhow::anyhow!("No inscription entry found for sequence number {} in block {} (likely due to reorg)", sequence_number, block_number))?;
+      if Index::is_brc20_latest_move(entry.brc20, entry.id, old_satpoint) {
+        // The index may have replaced this move with a later one since the
+        // transfers were read: skip it, the later block brings the new one.
+        match index.get_brc20_latest(sequence_number)? {
+          Some((height, count)) if height == block_number => { skipped.insert(sequence_number, count); },
+          _ => continue,
+        }
+      }
       if Charm::Burned.is_set(entry.charms) {
         burned.push((entry.id.to_string(), Self::charm_names(entry.charms).join(",")));
       }
-      if Self::untracks_brc20(entry.brc20, entry.id, old_satpoint) {
-        untracked_rows.push(Self::untracked_address_row(entry.id, block_number, block_timestamp, tx_offset, satpoint));
-      } else {
-        transfers.push(transfer);
-        entries.insert(sequence_number, entry);
-      }
+      transfers.push(transfer);
+      entries.insert(sequence_number, entry);
     }
 
-    if transfers.is_empty() && untracked_rows.is_empty() {
+    if transfers.is_empty() {
       log::debug!("No transfers found for block height: {:?}, skipping", block_number);
       Self::bulk_insert_inscription_blockstats(&deadpool_tx, block_number as i64).await
         .map_err(|err| anyhow::anyhow!("Failed to insert inscription blockstats for block {}: {}", block_number, err))?;
       return Ok(());
     }
     let t2 = Instant::now();
+    let transfer_vec = Self::build_transfer_rows(&index, &settings, fetcher, block_number, block_timestamp, transfers, &entries, &skipped).await?;
+    let latest_move_ids = transfer_vec.iter()
+      .filter(|transfer| transfer.skipped_transfers.is_some())
+      .map(|transfer| transfer.id.clone())
+      .collect::<Vec<_>>();
+    let t3 = Instant::now();
+    Self::delete_brc20_latest_moves(&deadpool_tx, &latest_move_ids).await
+      .map_err(|err| anyhow::anyhow!("Failed to delete replaced BRC-20 moves for block {}: {}", block_number, err))?;
+    let t4 = Instant::now();
+    let address_vec = transfer_vec.clone();
+    let t5 = Instant::now();
+    Self::bulk_insert_transfers(&deadpool_tx, transfer_vec).await
+      .map_err(|err| anyhow::anyhow!("Failed to insert transfers for block {}: {}", block_number, err))?;
+    let t6 = Instant::now();
+    Self::bulk_insert_addresses(&deadpool_tx, address_vec).await
+      .map_err(|err| anyhow::anyhow!("Failed to insert addresses for block {}: {}", block_number, err))?;
+    Self::mark_burned(&deadpool_tx, burned).await
+      .map_err(|err| anyhow::anyhow!("Failed to mark burned inscriptions for block {}: {}", block_number, err))?;
+    let t7 = Instant::now();
+    Self::bulk_insert_inscription_blockstats(&deadpool_tx, block_number as i64).await
+      .map_err(|err| anyhow::anyhow!("Failed to insert inscription blockstats for block {}: {}", block_number, err))?;
+    let t8 = Instant::now();
+    log::info!("Transfer indexer: Indexed block: {:?}", block_number);
+    Self::log_timings_condensed("Transfer processing", vec![
+      ("Get transfers", t2.duration_since(t1)),
+      ("Build rows", t3.duration_since(t2)),
+      ("Delete replaced moves", t4.duration_since(t3)),
+      ("Clone rows", t5.duration_since(t4)),
+      ("Insert transfers", t6.duration_since(t5)),
+      ("Insert addresses", t7.duration_since(t6)),
+      ("Insert blockstats", t8.duration_since(t7))
+    ], Duration::from_secs(1));
+    Ok(())
+  }
+
+  /// Build the transfers rows for ord's transfers in a block. `skipped` holds,
+  /// for BRC-20 latest moves, how many moves each one has replaced.
+  async fn build_transfer_rows(index: &Arc<Index>, settings: &Settings, fetcher: &Fetcher, block_number: u32, block_timestamp: i64, transfers: Vec<(u32, u32, SatPoint, SatPoint)>, entries: &HashMap<u32, InscriptionEntry>, skipped: &HashMap<u32, u32>) -> anyhow::Result<Vec<Transfer>> {
     let mut tx_id_list = transfers.clone().into_iter().map(|(_id, _tx_offset, _,satpoint)| satpoint.outpoint.txid).collect::<Vec<_>>();
     let transfer_counts: HashMap<Txid, u64> = tx_id_list.iter().fold(HashMap::new(), |mut acc, &x| {
       *acc.entry(x).or_insert(0) += 1;
@@ -1650,7 +1706,6 @@ impl Vermilion {
       }
     }
 
-    let t3 = Instant::now();
     let mut seq_point_transfer_details = Vec::new();
     for (sequence_number, tx_offset, old_satpoint, satpoint) in transfers {
       //1. Get ordinal receive address
@@ -1810,7 +1865,6 @@ impl Vermilion {
       seq_point_transfer_details.push((sequence_number, tx_offset, satpoint, address, prev_address, price, tx_fee, tx_size, burn_metadata));
     }
 
-    let t4 = Instant::now();
     let mut transfer_vec = Vec::new();
     for (sequence_number, tx_offset, point, address, prev_address, price, tx_fee, tx_size, burn_metadata) in seq_point_transfer_details {
       let id = entries[&sequence_number].id;
@@ -1830,34 +1884,11 @@ impl Vermilion {
         tx_size: tx_size as i64,
         is_genesis: point.outpoint.txid == id.txid,
         burn_metadata: burn_metadata,
+        skipped_transfers: skipped.get(&sequence_number).map(|count| *count as i64),
       };
       transfer_vec.push(transfer);
     }
-    let mut address_vec = transfer_vec.clone();
-    address_vec.extend(untracked_rows);
-    let t5 = Instant::now();
-    Self::bulk_insert_transfers(&deadpool_tx, transfer_vec).await
-      .map_err(|err| anyhow::anyhow!("Failed to insert transfers for block {}: {}", block_number, err))?;
-    let t6 = Instant::now();
-    Self::bulk_insert_addresses(&deadpool_tx, address_vec).await
-      .map_err(|err| anyhow::anyhow!("Failed to insert addresses for block {}: {}", block_number, err))?;
-    Self::mark_burned(&deadpool_tx, burned).await
-      .map_err(|err| anyhow::anyhow!("Failed to mark burned inscriptions for block {}: {}", block_number, err))?;
-    let t7 = Instant::now();
-    Self::bulk_insert_inscription_blockstats(&deadpool_tx, block_number as i64).await
-      .map_err(|err| anyhow::anyhow!("Failed to insert inscription blockstats for block {}: {}", block_number, err))?;
-    let t8 = Instant::now();
-    log::info!("Transfer indexer: Indexed block: {:?}", block_number);
-    Self::log_timings_condensed("Transfer processing", vec![
-      ("Get transfers", t2.duration_since(t1)),
-      ("Get txs", t3.duration_since(t2)),
-      ("Get addresses", t4.duration_since(t3)),
-      ("Create Vec", t5.duration_since(t4)),
-      ("Insert transfers", t6.duration_since(t5)),
-      ("Insert addresses", t7.duration_since(t6)),
-      ("Insert blockstats", t8.duration_since(t7))
-    ], Duration::from_secs(1));
-    Ok(())
+    Ok(transfer_vec)
   }
 
   async fn process_inscriptions(index: Arc<Index>, deadpool_tx: &deadpool_postgres::Transaction<'_>, settings: Settings, block_number: u32) -> anyhow::Result<()> {
@@ -3326,9 +3357,11 @@ impl Vermilion {
         tx_fee bigint,
         tx_size bigint,
         is_genesis boolean,
-        burn_metadata jsonb
+        burn_metadata jsonb,
+        skipped_transfers bigint
       )").await?;
     conn.simple_query(r"
+      ALTER TABLE transfers ADD COLUMN IF NOT EXISTS skipped_transfers bigint;
       CREATE INDEX IF NOT EXISTS index_transfers_id ON transfers (id);
       CREATE INDEX IF NOT EXISTS index_transfers_block ON transfers (block_number);
     ").await?;
@@ -3351,7 +3384,8 @@ impl Vermilion {
       tx_fee,
       tx_size,
       is_genesis,
-      burn_metadata) FROM STDIN BINARY"#;
+      burn_metadata,
+      skipped_transfers) FROM STDIN BINARY"#;
     let col_types = vec![
       Type::VARCHAR,
       Type::INT8,
@@ -3367,7 +3401,8 @@ impl Vermilion {
       Type::INT8,
       Type::INT8,
       Type::BOOL,
-      Type::JSONB
+      Type::JSONB,
+      Type::INT8
     ];
     let insert_start = Instant::now();
     let sink = tx.copy_in(copy_stm).await?;
@@ -3390,6 +3425,7 @@ impl Vermilion {
       row.push(&m.tx_size);
       row.push(&m.is_genesis);
       row.push(&m.burn_metadata);
+      row.push(&m.skipped_transfers);
       writer.as_mut().write(&row).await?;
     }
     let insert_finish = Instant::now();
@@ -3416,9 +3452,11 @@ impl Vermilion {
         tx_fee bigint,
         tx_size bigint,
         is_genesis boolean,
-        burn_metadata jsonb
+        burn_metadata jsonb,
+        skipped_transfers bigint
       )").await?;
     conn.simple_query(r"
+      ALTER TABLE addresses ADD COLUMN IF NOT EXISTS skipped_transfers bigint;
       CREATE INDEX IF NOT EXISTS index_address ON addresses (address);
     ").await?;
     Ok(())
@@ -3460,6 +3498,27 @@ impl Vermilion {
     rows.into_iter().rev().filter(|row| seen.insert(row.id.clone())).collect()
   }
 
+  /// Delete the stored latest move of each BRC-20 in `ids` before its new one is
+  /// inserted: any row after genesis and the first transfer. The delete trigger
+  /// skips these rows, as the new move updates addresses and collection totals
+  /// keep the volume of replaced moves.
+  async fn delete_brc20_latest_moves(tx: &deadpool_postgres::Transaction<'_>, ids: &[String]) -> anyhow::Result<()> {
+    if ids.is_empty() {
+      return Ok(());
+    }
+    tx.execute("SELECT set_config('vermilion.replacing_latest_move', 'on', true)", &[]).await?;
+    tx.execute(
+      "DELETE FROM transfers t
+        WHERE t.id = ANY($1) AND NOT t.is_genesis
+          AND EXISTS (SELECT 1 FROM transfers f
+                       WHERE f.id = t.id AND NOT f.is_genesis
+                         AND (f.block_number, f.tx_offset) < (t.block_number, t.tx_offset))",
+      &[&ids]
+    ).await?;
+    tx.execute("SELECT set_config('vermilion.replacing_latest_move', 'off', true)", &[]).await?;
+    Ok(())
+  }
+
   pub(crate) async fn bulk_insert_addresses(tx: &deadpool_postgres::Transaction<'_>, transfer_vec: Vec<Transfer>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     //ON CONFLICT DO UPDATE command cannot affect row a second time, so keep one row per inscription
     let transfer_vec = Self::latest_address_rows(transfer_vec);
@@ -3479,7 +3538,8 @@ impl Vermilion {
       tx_fee,
       tx_size,
       is_genesis,
-      burn_metadata) FROM STDIN BINARY"#;
+      burn_metadata,
+      skipped_transfers) FROM STDIN BINARY"#;
     let col_types = vec![
       Type::VARCHAR,
       Type::INT8,
@@ -3495,7 +3555,8 @@ impl Vermilion {
       Type::INT8,
       Type::INT8,
       Type::BOOL,
-      Type::JSONB
+      Type::JSONB,
+      Type::INT8
     ];
     let sink = tx.copy_in(copy_stm).await?;
     let writer = BinaryCopyInWriter::new(sink, &col_types);
@@ -3517,6 +3578,7 @@ impl Vermilion {
       row.push(&m.tx_size);
       row.push(&m.is_genesis);
       row.push(&m.burn_metadata);
+      row.push(&m.skipped_transfers);
       writer.as_mut().write(&row).await?;
     }
     writer.finish().await?;
@@ -3530,7 +3592,12 @@ impl Vermilion {
       satpoint_offset = EXCLUDED.satpoint_offset,
       address = EXCLUDED.address,
       is_genesis = EXCLUDED.is_genesis,
-      burn_metadata = EXCLUDED.burn_metadata").await?;
+      previous_address = EXCLUDED.previous_address,
+      price = EXCLUDED.price,
+      tx_fee = EXCLUDED.tx_fee,
+      tx_size = EXCLUDED.tx_size,
+      burn_metadata = EXCLUDED.burn_metadata,
+      skipped_transfers = EXCLUDED.skipped_transfers").await?;
     Ok(())
   }
 
@@ -4614,7 +4681,8 @@ impl Vermilion {
         tx_fee: row.get("tx_fee"),
         tx_size: row.get("tx_size"),
         is_genesis: row.get("is_genesis"),
-        burn_metadata: row.get("burn_metadata")
+        burn_metadata: row.get("burn_metadata"),
+        skipped_transfers: row.get("skipped_transfers")
       });
     }
     Ok(transfers)
@@ -5631,7 +5699,8 @@ async fn get_trending_feed_items(pool: deadpool, n: u32, mut already_seen_bands:
       tx_fee: result.get("tx_fee"),
       tx_size: result.get("tx_size"),
       is_genesis: result.get("is_genesis"),
-      burn_metadata: result.get("burn_metadata")
+      burn_metadata: result.get("burn_metadata"),
+      skipped_transfers: result.get("skipped_transfers")
     };
     Ok(transfer)
   }
@@ -5657,7 +5726,8 @@ async fn get_trending_feed_items(pool: deadpool, n: u32, mut already_seen_bands:
       tx_fee: result.get("tx_fee"),
       tx_size: result.get("tx_size"),
       is_genesis: result.get("is_genesis"),
-      burn_metadata: result.get("burn_metadata")
+      burn_metadata: result.get("burn_metadata"),
+      skipped_transfers: result.get("skipped_transfers")
     };
     Ok(transfer)
   }
@@ -5685,7 +5755,8 @@ async fn get_trending_feed_items(pool: deadpool, n: u32, mut already_seen_bands:
         tx_fee: row.get("tx_fee"),
         tx_size: row.get("tx_size"),
         is_genesis: row.get("is_genesis"),
-        burn_metadata: row.get("burn_metadata")
+        burn_metadata: row.get("burn_metadata"),
+        skipped_transfers: row.get("skipped_transfers")
       });
     }
     Ok(transfers)
@@ -5714,7 +5785,8 @@ async fn get_trending_feed_items(pool: deadpool, n: u32, mut already_seen_bands:
         tx_fee: row.get("tx_fee"),
         tx_size: row.get("tx_size"),
         is_genesis: row.get("is_genesis"),
-        burn_metadata: row.get("burn_metadata")
+        burn_metadata: row.get("burn_metadata"),
+        skipped_transfers: row.get("skipped_transfers")
       });
     }
     Ok(transfers)
@@ -7128,6 +7200,12 @@ let full_query = Self::create_inscription_query_string(base_query, params);
       DECLARE v_collection_symbol TEXT;
       DECLARE v_parents VARCHAR(80)[];
       BEGIN
+        -- A BRC-20's latest move being replaced by a newer one: the new move
+        -- updates addresses, and collection totals keep the replaced volume.
+        IF current_setting('vermilion.replacing_latest_move', true) = 'on' THEN
+          RETURN OLD;
+        END IF;
+
         -- RAISE NOTICE 'delete_transfer: waiting for lock';
         LOCK TABLE transfers IN EXCLUSIVE MODE;
         -- RAISE NOTICE 'delete_transfer: lock acquired';
@@ -8467,30 +8545,28 @@ mod tests {
   }
 
   #[test]
-  fn untracks_brc20() {
-    let reveal = Txid::from_byte_array([1; 32]);
-    let first_transfer = Txid::from_byte_array([2; 32]);
-    let id = InscriptionId { txid: reveal, index: 0 };
-    let genesis = SatPoint {
-      outpoint: OutPoint::null(),
-      offset: 0,
-    };
-
-    for brc20 in [Brc20::Tracked, Brc20::Untracked] {
-      assert!(!Vermilion::untracks_brc20(brc20, id, genesis), "genesis");
-      assert!(!Vermilion::untracks_brc20(brc20, id, satpoint(reveal)), "first transfer");
-      assert!(Vermilion::untracks_brc20(brc20, id, satpoint(first_transfer)), "untracking transfer");
-    }
-
-    assert!(!Vermilion::untracks_brc20(Brc20::None, id, satpoint(first_transfer)), "not brc20");
-  }
-
-  #[test]
   fn latest_address_rows_keeps_last_move_per_inscription() {
     let txid = Txid::from_byte_array([3; 32]);
     let a = InscriptionId { txid: Txid::from_byte_array([1; 32]), index: 0 };
     let b = InscriptionId { txid: Txid::from_byte_array([2; 32]), index: 0 };
-    let row = |id, tx_offset| Vermilion::untracked_address_row(id, 1, 0, tx_offset, satpoint(txid));
+    let row = |id: InscriptionId, tx_offset: i64| Transfer {
+      id: id.to_string(),
+      block_number: 1,
+      block_timestamp: 0,
+      satpoint: satpoint(txid).to_string(),
+      tx_offset,
+      transaction: txid.to_string(),
+      vout: 0,
+      offset: 0,
+      address: String::new(),
+      previous_address: String::new(),
+      price: 0,
+      tx_fee: 0,
+      tx_size: 0,
+      is_genesis: false,
+      burn_metadata: None,
+      skipped_transfers: None,
+    };
 
     // a's moves are interleaved with b's in the block, and its highest tx_offset is not first
     let rows = Vermilion::latest_address_rows(vec![row(a, 2), row(b, 5), row(a, 9), row(b, 1)]);
@@ -8500,17 +8576,4 @@ mod tests {
     assert_eq!(picked, vec![(a.to_string(), 9), (b.to_string(), 5)]);
   }
 
-  #[test]
-  fn untracked_address_row() {
-    let txid = Txid::from_byte_array([3; 32]);
-    let id = InscriptionId { txid: Txid::from_byte_array([1; 32]), index: 0 };
-    let row = Vermilion::untracked_address_row(id, 900_000, 1_700_000_000_000, 7, satpoint(txid));
-
-    assert_eq!(row.id, id.to_string());
-    assert_eq!(row.address, BRC20_UNTRACKED_ADDRESS);
-    assert_eq!(row.block_number, 900_000);
-    assert_eq!(row.tx_offset, 7);
-    assert_eq!(row.transaction, txid.to_string());
-    assert!(!row.is_genesis);
-  }
 }

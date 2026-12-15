@@ -441,6 +441,7 @@ impl Updater<'_> {
     let mut transaction_id_to_transaction = wtx.open_table(TRANSACTION_ID_TO_TRANSACTION)?;
     let mut height_to_transfers = wtx.open_multimap_table(HEIGHT_TO_TRANSFERS)?;
     let mut transaction_id_to_fee = wtx.open_table(TRANSACTION_ID_TO_FEE)?;
+    let mut sequence_number_to_brc20_latest = wtx.open_table(SEQUENCE_NUMBER_TO_BRC20_LATEST)?;
 
     let index_inscriptions = self.height >= self.index.settings.first_inscription_height()
       && self.index.index_inscriptions;
@@ -540,6 +541,7 @@ impl Updater<'_> {
       transaction_id_to_transaction: &mut transaction_id_to_transaction,
       unbound_inscriptions,
       height_to_transfers: &mut height_to_transfers,
+      sequence_number_to_brc20_latest: &mut sequence_number_to_brc20_latest,
       tx_offset: 0,
       transaction_id_to_fee: &mut transaction_id_to_fee
     };

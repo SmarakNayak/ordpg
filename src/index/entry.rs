@@ -287,42 +287,11 @@ impl Entry for RuneId {
   }
 }
 
-/// BRC-20 lifecycle, used to stop recording transfers once a BRC-20 inscription
-/// is spent. See `Inscription::brc20`.
-#[derive(Debug, Default, Eq, PartialEq, Clone, Copy)]
-pub enum Brc20 {
-  /// Not a BRC-20 inscription. Every transfer is recorded.
-  #[default]
-  None,
-  /// Valid until its first transfer. Genesis, the first transfer, and the
-  /// transfer after it (which marks it untracked) are recorded.
-  Tracked,
-  /// Spent: later transfers are not recorded.
-  Untracked,
-}
-
-impl Brc20 {
-  fn store(self) -> u8 {
-    match self {
-      Self::None => 0,
-      Self::Tracked => 1,
-      Self::Untracked => 2,
-    }
-  }
-
-  fn load(value: u8) -> Self {
-    match value {
-      0 => Self::None,
-      1 => Self::Tracked,
-      2 => Self::Untracked,
-      _ => panic!("invalid brc20 state {value}"),
-    }
-  }
-}
-
 #[derive(Debug, Eq, PartialEq, Clone)]
 pub struct InscriptionEntry {
-  pub brc20: Brc20,
+  /// A BRC-20 inscription: only genesis, its first transfer and its latest
+  /// move are kept in HEIGHT_TO_TRANSFERS. See `Inscription::brc20`.
+  pub brc20: bool,
   pub charms: u16,
   pub fee: u64,
   pub height: u32,
@@ -336,7 +305,7 @@ pub struct InscriptionEntry {
 }
 
 pub(crate) type InscriptionEntryValue = (
-  u8,                 // brc20
+  bool,               // brc20
   u16,                // charms
   u64,                // fee
   u32,                // height
@@ -369,7 +338,7 @@ impl Entry for InscriptionEntry {
     ): InscriptionEntryValue,
   ) -> Self {
     Self {
-      brc20: Brc20::load(brc20),
+      brc20,
       charms,
       fee,
       height,
@@ -385,7 +354,7 @@ impl Entry for InscriptionEntry {
 
   fn store(self) -> Self::Value {
     (
-      self.brc20.store(),
+      self.brc20,
       self.charms,
       self.fee,
       self.height,
@@ -542,7 +511,7 @@ mod tests {
       .unwrap();
 
     let entry = InscriptionEntry {
-      brc20: Brc20::Untracked,
+      brc20: true,
       charms: 0,
       fee: 1,
       height: 2,
@@ -556,7 +525,7 @@ mod tests {
     };
 
     let value = (
-      2,
+      true,
       0,
       1,
       2,
@@ -571,14 +540,6 @@ mod tests {
 
     assert_eq!(entry.clone().store(), value);
     assert_eq!(InscriptionEntry::load(value), entry);
-  }
-
-  #[test]
-  fn brc20_state() {
-    for state in [Brc20::None, Brc20::Tracked, Brc20::Untracked] {
-      assert_eq!(Brc20::load(state.store()), state);
-    }
-    assert_eq!(Brc20::default(), Brc20::None);
   }
 
   #[test]

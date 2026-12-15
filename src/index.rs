@@ -38,7 +38,7 @@ use {
   },
 };
 
-pub use self::entry::{Brc20, RuneEntry};
+pub use self::entry::RuneEntry;
 
 pub(crate) mod entry;
 pub mod event;
@@ -52,9 +52,10 @@ mod utxo_entry;
 #[cfg(test)]
 pub(crate) mod testing;
 
-// 35: InscriptionEntry gained `brc20`, and BRC-20 transfers after the first are
-// no longer written to HEIGHT_TO_TRANSFERS (vermilion fork; upstream is 34).
-const SCHEMA_VERSION: u64 = 35;
+// 36: InscriptionEntry gained `brc20`, and HEIGHT_TO_TRANSFERS keeps only the
+// genesis, first transfer and latest move of a BRC-20, tracked in
+// SEQUENCE_NUMBER_TO_BRC20_LATEST (vermilion fork; upstream is 34).
+const SCHEMA_VERSION: u64 = 36;
 
 define_multimap_table! { LATEST_CHILD_SEQUENCE_NUMBER_TO_COLLECTION_SEQUENCE_NUMBER, u32, u32 }
 define_multimap_table! { SAT_TO_SEQUENCE_NUMBER, u64, u32 }
@@ -75,6 +76,7 @@ define_table! { OUTPOINT_TO_UTXO_ENTRY, &OutPointValue, &UtxoEntry }
 define_table! { RUNE_ID_TO_RUNE_ENTRY, RuneIdValue, RuneEntryValue }
 define_table! { RUNE_TO_RUNE_ID, u128, RuneIdValue }
 define_table! { SAT_TO_SATPOINT, u64, &SatPointValue }
+define_table! { SEQUENCE_NUMBER_TO_BRC20_LATEST, u32, (u32, u32) }
 define_table! { SEQUENCE_NUMBER_TO_INSCRIPTION_ENTRY, u32, InscriptionEntryValue }
 define_table! { SEQUENCE_NUMBER_TO_RUNE_ID, u32, RuneIdValue }
 define_table! { SEQUENCE_NUMBER_TO_SATPOINT, u32, &SatPointValue }
@@ -340,6 +342,7 @@ impl Index {
         tx.open_table(RUNE_ID_TO_RUNE_ENTRY)?;
         tx.open_table(RUNE_TO_RUNE_ID)?;
         tx.open_table(SAT_TO_SATPOINT)?;
+        tx.open_table(SEQUENCE_NUMBER_TO_BRC20_LATEST)?;
         tx.open_table(SEQUENCE_NUMBER_TO_INSCRIPTION_ENTRY)?;
         tx.open_table(SEQUENCE_NUMBER_TO_RUNE_ID)?;
         tx.open_table(SEQUENCE_NUMBER_TO_SATPOINT)?;
@@ -2227,18 +2230,58 @@ impl Index {
     let height_to_transfers = rtx.open_multimap_table(HEIGHT_TO_TRANSFERS)?;
     let transfers = height_to_transfers.get(&height)?;
     for transfer in transfers {
-      let result = transfer?;
-      let transfer = result.value();
-      let (sequence_number, offset_satpoints) = transfer.split_at(4);
-      let (tx_offset, satpoints) = offset_satpoints.split_at(4);
-      let (old_satpoint, new_satpoint) = satpoints.split_at(44);
-      let sequence_number = u32::from_ne_bytes(sequence_number.try_into()?);
-      let tx_offset = u32::from_ne_bytes(tx_offset.try_into()?);
-      let old_satpoint: SatPoint = SatPoint::load(old_satpoint.try_into()?);
-      let new_satpoint: SatPoint = SatPoint::load(new_satpoint.try_into()?);
-      return_vec.push((sequence_number, tx_offset, old_satpoint, new_satpoint));
+      return_vec.push(Self::decode_transfer(transfer?.value()));
     }
     Ok(return_vec)
+  }
+
+  /// A HEIGHT_TO_TRANSFERS value: sequence number, tx offset, old satpoint and
+  /// new satpoint.
+  pub(crate) fn encode_transfer(
+    sequence_number: u32,
+    tx_offset: u32,
+    old_satpoint: SatPoint,
+    new_satpoint: SatPoint,
+  ) -> [u8; 96] {
+    let mut transfer = [0; 96];
+    transfer[0..4].copy_from_slice(&sequence_number.to_ne_bytes());
+    transfer[4..8].copy_from_slice(&tx_offset.to_ne_bytes());
+    transfer[8..52].copy_from_slice(&old_satpoint.store());
+    transfer[52..96].copy_from_slice(&new_satpoint.store());
+    transfer
+  }
+
+  pub(crate) fn decode_transfer(transfer: &[u8; 96]) -> (u32, u32, SatPoint, SatPoint) {
+    (
+      u32::from_ne_bytes(transfer[0..4].try_into().unwrap()),
+      u32::from_ne_bytes(transfer[4..8].try_into().unwrap()),
+      SatPoint::load(transfer[8..52].try_into().unwrap()),
+      SatPoint::load(transfer[52..96].try_into().unwrap()),
+    )
+  }
+
+  /// Whether a transfer of an inscription is a BRC-20's latest move, the only
+  /// one of its moves after the first transfer that is kept. Genesis has a null
+  /// old satpoint and the first transfer spends an output of the reveal
+  /// transaction, so a BRC-20 transfer that is neither is a latest move.
+  pub(crate) fn is_brc20_latest_move(
+    brc20: bool,
+    inscription_id: InscriptionId,
+    old_satpoint: SatPoint,
+  ) -> bool {
+    brc20 && !old_satpoint.outpoint.is_null() && old_satpoint.outpoint.txid != inscription_id.txid
+  }
+
+  /// The height of a BRC-20's latest move and how many moves it has replaced.
+  pub(crate) fn get_brc20_latest(&self, sequence_number: u32) -> Result<Option<(u32, u32)>> {
+    Ok(
+      self
+        .database
+        .begin_read()?
+        .open_table(SEQUENCE_NUMBER_TO_BRC20_LATEST)?
+        .get(&sequence_number)?
+        .map(|guard| guard.value()),
+    )
   }
 
   pub(crate) fn get_inscription_entry_by_sequence_number(
@@ -4934,57 +4977,69 @@ mod tests {
     sequence_numbers
   }
 
-  #[test]
-  fn brc20_records_genesis_first_transfer_and_untracking_transfer() {
-    for context in Context::configurations() {
-      context.mine_blocks(1);
-
-      let txid = context.core.broadcast_tx(TransactionTemplate {
-        inputs: &[(
-          1,
-          0,
-          0,
-          inscription(
-            "text/plain;charset=utf-8",
-            r#"{"p":"brc-20","op":"transfer","tick":"ordi","amt":"100"}"#,
-          )
-          .to_witness(),
-        )],
-        ..default()
-      });
-      let brc20 = InscriptionId { txid, index: 0 };
-      context.mine_blocks(1);
-
-      let state = |context: &Context| {
+  /// The heights at which a sequence number has transfers recorded.
+  fn transfer_heights(context: &Context, sequence_number: u32) -> Vec<u32> {
+    (0..=context.index.block_count().unwrap())
+      .filter(|height| {
         context
           .index
-          .get_inscription_entry(brc20)
+          .get_transfers_by_block_height(*height)
           .unwrap()
-          .unwrap()
-          .brc20
-      };
+          .iter()
+          .any(|(transferred, ..)| *transferred == sequence_number)
+      })
+      .collect()
+  }
 
-      assert_eq!(state(&context), Brc20::Tracked);
-      assert_eq!(transferred_sequence_numbers(&context, 2), [0], "genesis");
+  fn inscribe_brc20(context: &Context) -> InscriptionId {
+    context.mine_blocks(1);
+    let txid = context.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(
+        1,
+        0,
+        0,
+        inscription(
+          "text/plain;charset=utf-8",
+          r#"{"p":"brc-20","op":"transfer","tick":"ordi","amt":"100"}"#,
+        )
+        .to_witness(),
+      )],
+      ..default()
+    });
+    context.mine_blocks(1);
+    InscriptionId { txid, index: 0 }
+  }
 
-      let mut height = 2;
-      for (expected, expected_state) in [
-        (vec![0], Brc20::Tracked),   // first transfer
-        (vec![0], Brc20::Untracked), // untracking transfer
-        (vec![], Brc20::Untracked),
-        (vec![], Brc20::Untracked),
+  /// Move the inscription held in output 0 of the second transaction of block
+  /// `height`, returning the new txid.
+  fn move_inscription(context: &Context, height: usize) -> Txid {
+    let txid = context.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(height, 1, 0, Default::default())],
+      ..default()
+    });
+    context.mine_blocks(1);
+    txid
+  }
+
+  #[test]
+  fn brc20_keeps_genesis_first_transfer_and_latest_move() {
+    for context in Context::configurations() {
+      let brc20 = inscribe_brc20(&context);
+
+      assert!(context.index.get_inscription_entry(brc20).unwrap().unwrap().brc20);
+      assert_eq!(transfer_heights(&context, 0), [2], "genesis");
+
+      for (height, expected_heights, expected_latest) in [
+        (2, vec![2, 3], None),             // first transfer
+        (3, vec![2, 3, 4], Some((4, 0))),  // first latest move
+        (4, vec![2, 3, 5], Some((5, 1))),  // replaces the one at 4
+        (5, vec![2, 3, 6], Some((6, 2))),
+        (6, vec![2, 3, 7], Some((7, 3))),
       ] {
-        let txid = context.core.broadcast_tx(TransactionTemplate {
-          inputs: &[(height as usize, 1, 0, Default::default())],
-          ..default()
-        });
-        context.mine_blocks(1);
-        height += 1;
+        let txid = move_inscription(&context, height);
 
-        assert_eq!(transferred_sequence_numbers(&context, height), expected);
-        assert_eq!(state(&context), expected_state);
-
-        // location tracking is unaffected by pruning
+        assert_eq!(transfer_heights(&context, 0), expected_heights);
+        assert_eq!(context.index.get_brc20_latest(0).unwrap(), expected_latest);
         assert_eq!(
           context.index.get_inscription_satpoint_by_id(brc20).unwrap(),
           Some(SatPoint {
@@ -4996,6 +5051,69 @@ mod tests {
     }
   }
 
+  #[test]
+  fn brc20_latest_move_is_restored_after_reorg() {
+    for mut context in Context::configurations() {
+      context.index.set_durability(redb::Durability::Immediate);
+
+      inscribe_brc20(&context);
+      move_inscription(&context, 2); // first transfer at 3
+      move_inscription(&context, 3); // latest move at 4
+      context.mine_blocks(6);
+      move_inscription(&context, 4); // replaces it at 11
+
+      assert_eq!(transfer_heights(&context, 0), [2, 3, 11]);
+      assert_eq!(context.index.get_brc20_latest(0).unwrap(), Some((11, 1)));
+
+      context.core.invalidate_tip();
+      context.mine_blocks(2);
+
+      assert_eq!(transfer_heights(&context, 0), [2, 3, 4]);
+      assert_eq!(context.index.get_brc20_latest(0).unwrap(), Some((4, 0)));
+    }
+  }
+
+  #[test]
+  fn is_brc20_latest_move() {
+    let reveal = Txid::from_byte_array([1; 32]);
+    let first_transfer = Txid::from_byte_array([2; 32]);
+    let id = InscriptionId { txid: reveal, index: 0 };
+    let at = |txid| SatPoint {
+      outpoint: OutPoint { txid, vout: 0 },
+      offset: 0,
+    };
+    let genesis = SatPoint {
+      outpoint: OutPoint::null(),
+      offset: 0,
+    };
+
+    assert!(!Index::is_brc20_latest_move(true, id, genesis), "genesis");
+    assert!(!Index::is_brc20_latest_move(true, id, at(reveal)), "first transfer");
+    assert!(Index::is_brc20_latest_move(true, id, at(first_transfer)), "latest move");
+    assert!(!Index::is_brc20_latest_move(false, id, at(first_transfer)), "not brc20");
+  }
+
+  #[test]
+  fn transfer_encoding_round_trips() {
+    let old = SatPoint {
+      outpoint: OutPoint {
+        txid: Txid::from_byte_array([1; 32]),
+        vout: 2,
+      },
+      offset: 3,
+    };
+    let new = SatPoint {
+      outpoint: OutPoint {
+        txid: Txid::from_byte_array([4; 32]),
+        vout: 5,
+      },
+      offset: 6,
+    };
+    assert_eq!(
+      Index::decode_transfer(&Index::encode_transfer(7, 8, old, new)),
+      (7, 8, old, new)
+    );
+  }
   #[test]
   fn non_brc20_transfers_are_all_recorded() {
     for context in Context::configurations() {
@@ -5013,15 +5131,7 @@ mod tests {
       let id = InscriptionId { txid, index: 0 };
       context.mine_blocks(1);
 
-      assert_eq!(
-        context
-          .index
-          .get_inscription_entry(id)
-          .unwrap()
-          .unwrap()
-          .brc20,
-        Brc20::None
-      );
+      assert!(!context.index.get_inscription_entry(id).unwrap().unwrap().brc20);
 
       for height in 2..5 {
         context.core.broadcast_tx(TransactionTemplate {
@@ -5038,7 +5148,7 @@ mod tests {
   }
 
   #[test]
-  fn reinscription_on_a_spent_brc20_sat_keeps_its_own_transfers() {
+  fn reinscription_on_a_brc20_sat_keeps_its_own_transfers() {
     for context in Context::configurations() {
       context.mine_blocks(1);
 
@@ -5066,9 +5176,9 @@ mod tests {
       context.mine_blocks(1);
       assert_eq!(transferred_sequence_numbers(&context, 3), [0, 1]);
 
-      // Both inscriptions move together: the BRC-20 is recorded once more as
-      // its untracking transfer, then only the non-BRC-20 one is recorded.
-      for (height, expected) in [(3, vec![0, 1]), (4, vec![1]), (5, vec![1])] {
+      // Both inscriptions move together: each move is recorded for both, but
+      // the BRC-20 keeps only its latest one.
+      for (height, expected) in [(3, vec![0, 1]), (4, vec![0, 1]), (5, vec![0, 1])] {
         context.core.broadcast_tx(TransactionTemplate {
           inputs: &[(height, 1, 0, Default::default())],
           ..default()
@@ -5079,6 +5189,9 @@ mod tests {
           expected
         );
       }
+
+      assert_eq!(transfer_heights(&context, 0), [2, 3, 6]);
+      assert_eq!(transfer_heights(&context, 1), [3, 4, 5, 6]);
     }
   }
 

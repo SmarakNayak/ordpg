@@ -36,9 +36,6 @@ enum Origin {
   Old {
     sequence_number: u32,
     old_satpoint: SatPoint,
-    /// False once a BRC-20 inscription is untracked: its transfers are left
-    /// out of HEIGHT_TO_TRANSFERS. See `Brc20`.
-    record_transfer: bool,
   },
 }
 
@@ -65,6 +62,7 @@ pub(super) struct InscriptionUpdater<'a, 'tx> {
   pub(super) transaction_id_to_transaction: &'a mut Table<'tx, &'static TxidValue, &'static [u8]>,
   pub(super) unbound_inscriptions: u64,
   pub(super) height_to_transfers: &'a mut MultimapTable<'tx, u32, &'static [u8; 96]>,
+  pub(super) sequence_number_to_brc20_latest: &'a mut Table<'tx, u32, (u32, u32)>,
   pub(super) tx_offset: u32,
   pub(super) transaction_id_to_fee: &'a mut Table<'tx, &'static TxidValue, u64>,
 }
@@ -122,28 +120,24 @@ impl InscriptionUpdater<'_, '_> {
 
         let inscription_id = entry.id;
 
-        let record_transfer = match entry.brc20 {
-          Brc20::None => true,
-          // An inscription that has never moved still sits in an output of its
-          // reveal transaction, so this is its first transfer exactly when the
-          // input being spent comes from that transaction. Any other transfer
-          // spends it: record that one so the indexer can mark it untracked,
-          // and skip the rest.
-          Brc20::Tracked => {
-            if old_satpoint.outpoint.txid != inscription_id.txid {
-              self.sequence_number_to_entry.insert(
-                sequence_number,
-                &InscriptionEntry {
-                  brc20: Brc20::Untracked,
-                  ..entry
-                }
-                .store(),
-              )?;
+        // A BRC-20 keeps only its latest move after its first transfer: drop the
+        // previous one from HEIGHT_TO_TRANSFERS and count it as skipped.
+        if Index::is_brc20_latest_move(entry.brc20, inscription_id, old_satpoint) {
+          let previous = self
+            .sequence_number_to_brc20_latest
+            .get(sequence_number)?
+            .map(|guard| guard.value());
+          let skipped = match previous {
+            Some((height, skipped)) => {
+              self.remove_brc20_latest_move(height, sequence_number, inscription_id)?;
+              skipped + 1
             }
-            true
-          }
-          Brc20::Untracked => false,
-        };
+            None => 0,
+          };
+          self
+            .sequence_number_to_brc20_latest
+            .insert(sequence_number, (self.height, skipped))?;
+        }
 
         let offset = total_input_value + old_satpoint_offset;
         floating_inscriptions.push(Flotsam {
@@ -152,7 +146,6 @@ impl InscriptionUpdater<'_, '_> {
           origin: Origin::Old {
             sequence_number,
             old_satpoint,
-            record_transfer,
           },
         });
 
@@ -590,7 +583,7 @@ impl InscriptionUpdater<'_, '_> {
         self.sequence_number_to_entry.insert(
           sequence_number,
           &InscriptionEntry {
-            brc20: if brc20 { Brc20::Tracked } else { Brc20::None },
+            brc20,
             charms,
             fee,
             height: self.height,
@@ -650,25 +643,50 @@ impl InscriptionUpdater<'_, '_> {
 
     output_utxo_entry.push_inscription(sequence_number, satpoint.offset, index);
     let old_satpoint = match cloned_flotsam.origin {
-      Origin::New { .. } => SatPoint{outpoint: OutPoint::null(), offset: 0},
-      Origin::Old {
-        record_transfer: false,
-        ..
-      } => return Ok(()),
+      Origin::New { .. } => SatPoint {
+        outpoint: OutPoint::null(),
+        offset: 0,
+      },
       Origin::Old { old_satpoint, .. } => old_satpoint,
     };
-    let transfer: [u8; 96] = {
-      let mut transfer: [u8; 96] = [0; 96];
-      let (one, two_three_four) = transfer.split_at_mut(4);
-      let (two, three_four) = two_three_four.split_at_mut(4);
-      let (three, four) = three_four.split_at_mut(44);
-      one.copy_from_slice(&sequence_number.to_ne_bytes());
-      two.copy_from_slice(&self.tx_offset.to_ne_bytes());
-      three.copy_from_slice(&old_satpoint.store());
-      four.copy_from_slice(&satpoint.store());
-      transfer
-    };
+    let transfer = Index::encode_transfer(sequence_number, self.tx_offset, old_satpoint, satpoint);
     self.height_to_transfers.insert(&self.height, &transfer)?;
+
+    Ok(())
+  }
+
+  /// Delete this BRC-20's previous latest move, recorded at `height`, because a
+  /// newer move replaces it. That block can also hold its genesis and first
+  /// transfer, which are kept. It never holds two latest moves for it, because
+  /// a second move in the same block deletes the first. So exactly one entry is
+  /// deleted.
+  fn remove_brc20_latest_move(
+    &mut self,
+    height: u32,
+    sequence_number: u32,
+    inscription_id: InscriptionId,
+  ) -> Result {
+    let mut previous = Vec::new();
+    for transfer in self.height_to_transfers.get(&height)? {
+      let transfer = *transfer?.value();
+      let (transfer_sequence_number, _, old_satpoint, _) = Index::decode_transfer(&transfer);
+      if transfer_sequence_number == sequence_number
+        && Index::is_brc20_latest_move(true, inscription_id, old_satpoint)
+      {
+        previous.push(transfer);
+      }
+    }
+
+    if previous.len() != 1 {
+      log::warn!(
+        "expected one latest move of BRC-20 {inscription_id} at height {height}, found {}",
+        previous.len()
+      );
+    }
+
+    for transfer in previous {
+      self.height_to_transfers.remove(&height, &transfer)?;
+    }
 
     Ok(())
   }
