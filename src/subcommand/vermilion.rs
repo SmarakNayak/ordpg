@@ -195,6 +195,9 @@ pub struct Metadata {
   spaced_rune: Option<String>,
   raw_properties: serde_json::Value,
   inscribed_by_address: Option<String>,
+  /// `raw_properties` as ord decodes it: gallery items and attributes (title
+  /// and traits). Empty if ord cannot decode it, and null without properties.
+  properties: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Serialize, JsonSchema)]
@@ -2124,6 +2127,12 @@ impl Vermilion {
     }
   }
 
+  /// Properties as ord decodes them, or None when the inscription has none.
+  /// ord decodes all or nothing: properties it cannot read decode as empty.
+  fn decoded_properties(inscription: &Inscription) -> serde_json::Result<Option<serde_json::Value>> {
+    inscription.properties.as_ref().map(|_| serde_json::to_value(inscription.properties())).transpose()
+  }
+
   fn raw_inscription_properties(inscription: &Inscription) -> Option<CborValue> {
     ciborium::from_reader(Cursor::new(inscription.properties.as_ref()?)).ok()
   }
@@ -2248,6 +2257,7 @@ impl Vermilion {
       }
     };
     let raw_properties = Self::raw_inscription_properties(&inscription).map(|cbor| Self::cbor_to_json(cbor)).unwrap_or_default();
+    let properties = Self::decoded_properties(&inscription)?;
     let text = match inscription.body() {
       Some(body) => {
         let text = String::from_utf8(body.to_vec());
@@ -2391,6 +2401,7 @@ impl Vermilion {
       spaced_rune: rune.map(|rune| rune.to_string()),
       raw_properties: raw_properties,
       inscribed_by_address: Some(inscribed_by_address),
+      properties,
     };
     let t2 = Instant::now();
     let sat_metadata = match entry.sat {
@@ -2569,9 +2580,11 @@ impl Vermilion {
         is_recursive boolean,
         spaced_rune varchar(100),
         raw_properties jsonb,
-        inscribed_by_address varchar(80)
+        inscribed_by_address varchar(80),
+        properties jsonb
       )").await?;
     conn.simple_query(r"
+      ALTER TABLE ordinals ADD COLUMN IF NOT EXISTS properties jsonb;
       CREATE INDEX IF NOT EXISTS index_metadata_number ON ordinals (number);
       CREATE INDEX IF NOT EXISTS index_metadata_block ON ordinals (genesis_height);
       CREATE INDEX IF NOT EXISTS index_metadata_sha256 ON ordinals (sha256);
@@ -2647,9 +2660,11 @@ impl Vermilion {
         inscribed_by_address varchar(80),
         collection_symbol varchar(50),
         off_chain_metadata jsonb,
-        collection_name text
+        collection_name text,
+        properties jsonb
       )").await?;
     conn.simple_query(r"
+      ALTER TABLE ordinals_full_t ADD COLUMN IF NOT EXISTS properties jsonb;
       CREATE INDEX IF NOT EXISTS index_metadata_full_number ON ordinals_full_t (number);
       CREATE INDEX IF NOT EXISTS index_metadata_full_block ON ordinals_full_t (genesis_height);
       CREATE INDEX IF NOT EXISTS index_metadata_full_sha256 ON ordinals_full_t (sha256);
@@ -3083,7 +3098,8 @@ impl Vermilion {
       is_recursive,
       spaced_rune,
       raw_properties,
-      inscribed_by_address) FROM STDIN BINARY"#;
+      inscribed_by_address,
+      properties) FROM STDIN BINARY"#;
     let col_types = vec![
       Type::INT8,
       Type::VARCHAR,
@@ -3116,7 +3132,8 @@ impl Vermilion {
       Type::BOOL,
       Type::VARCHAR,
       Type::JSONB,
-      Type::VARCHAR
+      Type::VARCHAR,
+      Type::JSONB
     ];
     let insert_start = Instant::now();
 
@@ -3162,6 +3179,7 @@ impl Vermilion {
       row.push(&m.spaced_rune);
       row.push(&m.raw_properties);
       row.push(&m.inscribed_by_address);
+      row.push(&m.properties);
       writer.as_mut().write(&row).await?;
     }
     let insert_finish = Instant::now();
@@ -7378,7 +7396,8 @@ let full_query = Self::create_inscription_query_string(base_query, params);
           inscribed_by_address,
           collection_symbol,
           off_chain_metadata,
-          collection_name
+          collection_name,
+          properties
         )
         SELECT
           o.sequence_number,
@@ -7415,7 +7434,8 @@ let full_query = Self::create_inscription_query_string(base_query, params);
           o.inscribed_by_address,
           c.collection_symbol,
           c.off_chain_metadata,
-          l.name as collection_name
+          l.name as collection_name,
+          o.properties
         FROM inserted_ordinals o
         LEFT JOIN collections c ON o.id = c.id
         LEFT JOIN collection_list l ON c.collection_symbol = l.collection_symbol
@@ -8576,4 +8596,42 @@ mod tests {
     assert_eq!(picked, vec![(a.to_string(), 9), (b.to_string(), 5)]);
   }
 
+
+  #[test]
+  fn decoded_properties() {
+    use crate::properties::{Attributes, Properties, Trait, Traits};
+
+    let with_properties = |properties: Option<Vec<u8>>| Inscription {
+      properties,
+      ..Default::default()
+    };
+
+    assert_eq!(Vermilion::decoded_properties(&with_properties(None)).unwrap(), None);
+
+    let properties = Properties {
+      attributes: Attributes {
+        title: Some("Puppet".into()),
+        traits: Traits {
+          items: vec![
+            ("Background".into(), Trait::String("Blue".into())),
+            ("Level".into(), Trait::Integer(3)),
+          ],
+        },
+      },
+      ..Default::default()
+    };
+    assert_eq!(
+      Vermilion::decoded_properties(&with_properties(properties.to_inline_cbor())).unwrap(),
+      Some(serde_json::json!({
+        "gallery": [],
+        "attributes": {"title": "Puppet", "traits": {"Background": "Blue", "Level": 3}},
+      }))
+    );
+
+    // Not ord's format: decodes as empty properties, unlike an inscription without any
+    assert_eq!(
+      Vermilion::decoded_properties(&with_properties(Some(vec![0xff, 0x00]))).unwrap(),
+      Some(serde_json::to_value(Properties::default()).unwrap())
+    );
+  }
 }
