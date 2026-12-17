@@ -28,18 +28,14 @@ server_password: bar
 server_url: http://localhost:8888
 server_username: foo
 
-# DB must already exist, tables will be automatically created
-db_connection_string: mysql://username:password@localhost:3306/database_name
+# Vermilion: Postgres connection. The database must already exist; tables are created automatically.
+db_host: localhost
+db_name: vermilion
+db_user: username
+db_password: password
 
-# if you want to reindex (i.e. new db/new db format/new s3 bucket), this will setting will start the indexer from the desired number, rather than the last populated number in db
-# start_number_override: 0
+# Vermilion: Magic Eden API key (Magic Eden has shut down; kept for older deployments)
+magiceden_api_key: key
 
-# AWS S3 bucket name
-s3_bucket_name: vermilion-ordinals
-
-# Skip uploading inscription numbers before this number. Saves money if you have already uploaded inscriptions to s3
-s3_upload_start_number: 0
-
-# Make a HEAD request to s3 to check if inscription content exists before making a POST upload
-# Useful if unsure what inscription numbers have been uploaded. HEAD requests are 8% the price of a POST, so can save money.
-s3_head_check: true
+# Vermilion: secret that signs the social API's access tokens
+access_token_secret: secret
