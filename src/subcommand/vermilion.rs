@@ -68,6 +68,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use deadpool_postgres::{ManagerConfig, Pool as deadpool, RecyclingMethod};
 use tokio_postgres::NoTls;
 
+/// Largest decompressed inscription body the indexer reads. The largest inscription is about
+/// 4 MB and code compresses around 4-6x, so this covers real content, while a zip bomb stops here.
+const MAX_DECOMPRESSED_BODY: u64 = 32 * 1024 * 1024;
+
 const COLLECTION_SNAPSHOT_URL: &str = "https://github.com/SmarakNayak/vermilion/releases/download/magiceden-snapshot-20261204";
 // (table, sha256 of its .tsv.gz), in load order
 const COLLECTION_SNAPSHOT_FILES: [(&str, &str); 2] = [
@@ -2133,6 +2137,26 @@ impl Vermilion {
     inscription.properties.as_ref().map(|_| serde_json::to_value(inscription.properties())).transpose()
   }
 
+  /// An inscription's body, decompressed if it is brotli or gzip encoded. None without a body,
+  /// with an unknown or invalid encoding, or if it decompresses past MAX_DECOMPRESSED_BODY.
+  fn decoded_body(inscription: &Inscription) -> Option<Vec<u8>> {
+    let body = inscription.body()?;
+    match inscription.content_encoding().as_ref().map(|encoding| encoding.as_bytes()) {
+      None => Some(body.to_vec()),
+      Some(b"br") => Self::read_capped(brotli::Decompressor::new(body, 4096)),
+      Some(b"gzip") => Self::read_capped(flate2::read::GzDecoder::new(body)),
+      Some(_) => None,
+    }
+  }
+
+  /// Reads at most MAX_DECOMPRESSED_BODY bytes: a few compressed kilobytes can expand to
+  /// gigabytes (a zip bomb), so decompression stops at the limit and larger output is rejected.
+  fn read_capped(reader: impl std::io::Read) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(reader, MAX_DECOMPRESSED_BODY + 1), &mut out).ok()?;
+    (out.len() as u64 <= MAX_DECOMPRESSED_BODY).then_some(out)
+  }
+
   fn raw_inscription_properties(inscription: &Inscription) -> Option<CborValue> {
     ciborium::from_reader(Cursor::new(inscription.properties.as_ref()?)).ok()
   }
@@ -2258,18 +2282,7 @@ impl Vermilion {
     };
     let raw_properties = Self::raw_inscription_properties(&inscription).map(|cbor| Self::cbor_to_json(cbor)).unwrap_or_default();
     let properties = Self::decoded_properties(&inscription)?;
-    let text = match inscription.body() {
-      Some(body) => {
-        let text = String::from_utf8(body.to_vec());
-        match text {
-          Ok(text) => Some(text),
-          Err(_) => None
-        }
-      },
-      None => {
-        None
-      }
-    };
+    let text = Self::decoded_body(&inscription).and_then(|body| String::from_utf8(body).ok());
     let referenced_ids = match text.clone() {
       Some(text) => {
         let re = regex::Regex::new(r"([[:xdigit:]]{64}i\d+)").unwrap();
@@ -8633,5 +8646,40 @@ mod tests {
       Vermilion::decoded_properties(&with_properties(Some(vec![0xff, 0x00]))).unwrap(),
       Some(serde_json::to_value(Properties::default()).unwrap())
     );
+  }
+
+  #[test]
+  fn decoded_body() {
+    use std::io::Write;
+    let with = |body: &[u8], encoding: Option<&str>| Inscription {
+      body: Some(body.to_vec()),
+      content_encoding: encoding.map(|e| e.as_bytes().to_vec()),
+      ..Default::default()
+    };
+    let brotli = |data: &[u8]| {
+      let mut out = Vec::new();
+      brotli::CompressorWriter::new(&mut out, 4096, 9, 22).write_all(data).unwrap();
+      out
+    };
+    let gzip = |data: &[u8]| {
+      let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+      encoder.write_all(data).unwrap();
+      encoder.finish().unwrap()
+    };
+    let text = b"function setup() { createCanvas(400, 400); }";
+
+    assert_eq!(Vermilion::decoded_body(&with(text, None)).as_deref(), Some(&text[..]));
+    assert_eq!(Vermilion::decoded_body(&with(&brotli(text), Some("br"))).as_deref(), Some(&text[..]));
+    assert_eq!(Vermilion::decoded_body(&with(&gzip(text), Some("gzip"))).as_deref(), Some(&text[..]));
+    assert_eq!(Vermilion::decoded_body(&with(text, Some("zstd"))), None, "unknown encoding");
+    assert_eq!(Vermilion::decoded_body(&with(text, Some("br"))), None, "not valid brotli");
+    assert_eq!(Vermilion::decoded_body(&Inscription::default()), None, "no body");
+
+    // A zip bomb: a few hundred bytes that expand past the limit are rejected
+    let bomb = vec![0u8; (MAX_DECOMPRESSED_BODY * 2) as usize];
+    for (compressed, encoding) in [(brotli(&bomb), "br"), (gzip(&bomb), "gzip")] {
+      assert!(compressed.len() < 1 << 20, "{encoding} bomb is {} bytes", compressed.len());
+      assert_eq!(Vermilion::decoded_body(&with(&compressed, Some(encoding))), None, "{encoding} bomb");
+    }
   }
 }
